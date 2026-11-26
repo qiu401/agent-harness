@@ -69,14 +69,40 @@ export class RuleBasedLLM implements LLM {
       }
     }
 
-    // 2. 收集已有的工具观察
+    // 2. 收集"本轮"的工具观察
+    // 多轮对话时历史里还留着上一轮的 tool 消息。如果把它们也算进来，
+    // 本轮一开口就会以为"已经有正文了"，直接跳过搜索去作答。
+    // 所以只取最后一条 user 消息之后的部分。
+    let lastUserIdx = -1;
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === "user") {
+        lastUserIdx = i;
+        break;
+      }
+    }
     const observations: string[] = [];
-    for (let i = 0; i < messages.length; i++) {
+    for (let i = lastUserIdx + 1; i < messages.length; i++) {
       if (messages[i].role === "tool") observations.push(messages[i].content);
     }
 
-    // 3. 还没有任何资料 —— 先搜索
+    // 3. 本轮还没有拿到任何资料
     if (observations.length === 0) {
+      // 3.1 多轮追问：历史里已经有上一轮抓到的东西
+      //     直接引用作答，不要又去搜一遍——这正是 Session 存在的意义
+      const earlierTools: ChatMessage[] = [];
+      for (let i = 0; i < messages.length; i++) {
+        if (messages[i].role === "tool") earlierTools.push(messages[i]);
+      }
+      if (earlierTools.length > 0) {
+        const last = earlierTools[earlierTools.length - 1];
+        return JSON.stringify({
+          thought: "本轮没有新的检索需求，直接基于上一轮已获取的资料作答",
+          action: "final",
+          answer: summarize(last.content, 600),
+        });
+      }
+
+      // 3.2 首次提问：先搜索
       return JSON.stringify({
         thought: "我还没有任何资料，先用 web_search 检索关键词「" + task + "」",
         action: "tool",
@@ -163,7 +189,15 @@ export class OpenAICompatibleLLM implements LLM {
     const body = {
       model: this.model,
       messages: [{ role: "system", content: this.systemPrompt }].concat(
-        messages.map((m) => ({ role: m.role, content: m.content }))
+        messages.map((m) => {
+          // 兼容 OpenAI 接口：tool 角色消息必须带 tool_call_id（关联原生 tool_calls）。
+          // 我们是文本协议、没有原生 tool_calls，所以把工具观察降级为 user 角色并加标记，
+          // 避免服务端反序列化时报 missing tool_call_id。
+          if (m.role === "tool") {
+            return { role: "user" as const, content: "[工具观察] " + m.content };
+          }
+          return { role: m.role, content: m.content };
+        })
       ),
       temperature: 0,
     };
@@ -179,7 +213,12 @@ export class OpenAICompatibleLLM implements LLM {
     });
 
     if (!res.ok) {
-      throw new Error("LLM 请求失败：" + res.status + " " + res.statusText);
+      const errBody = await res.text();
+      const roles = body.messages.map((m) => m.role).join(",");
+      throw new Error(
+        "LLM 请求失败：" + res.status + " " + res.statusText +
+        " | messages=[" + roles + "] | " + errBody
+      );
     }
 
     const data = await res.json();

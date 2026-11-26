@@ -1,6 +1,11 @@
 #!/usr/bin/env node
 import { Agent } from "./core/agent";
 import { getTool, tools, describeTools } from "./core/tools";
+import { startChat } from "./app/chat";
+import { loadEnv } from "./core/env";
+
+// 启动时先读取项目根目录的 .env（TAVILY_API_KEY / LLM_API_KEY 等）
+loadEnv();
 
 const USAGE = `
 agent-harness —— dsh 最小 core 的命令行入口
@@ -11,12 +16,14 @@ agent-harness —— dsh 最小 core 的命令行入口
   node dist/cli.js web-fetch <URL>          调用 web_fetch 工具
   node dist/cli.js run "关键词"              串联演示：先搜索，再抓取第一条结果
   node dist/cli.js agent "任务描述"          用最小 core（Agent + ReAct 循环）自主完成任务
+  node dist/cli.js chat                     进入交互模式，连续多轮对话（exit 退出）
 
 示例：
   node dist/cli.js web-search "TypeScript node-fetch 用法" 3
   node dist/cli.js web-fetch https://httpbin.ceshiren.com/get
   node dist/cli.js run "deepseek harness"
   node dist/cli.js agent "搜索 TypeScript node-fetch 的用法并总结"
+  node dist/cli.js chat
 `.trim();
 
 /** 长文本截断，打印观察结果时用 */
@@ -159,6 +166,11 @@ async function main(): Promise<void> {
     }
     console.log("===== 结束 =====");
     console.log("");
+    return;
+  }
+
+  if (cmd === "chat" || cmd === "repl") {
+    await startChat();
     return;
   }
 

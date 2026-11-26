@@ -37,6 +37,8 @@ export interface LoopStep {
   /** 工具返回的内容（final 步为空） */
   observation: string;
   ok: boolean;
+  /** 工具执行耗时（毫秒），final 步为空 */
+  durationMs?: number;
 }
 
 export interface LoopResult {
@@ -73,17 +75,9 @@ export function parseDecision(text: string): AgentDecision | null {
   };
 }
 
-/** 把工具参数压成一行，打印轨迹时用 */
+/** 把工具参数压成一行 JSON，打印轨迹时用 */
 function briefArgs(args: Record<string, any>): string {
-  const keys = Object.keys(args || {});
-  if (keys.length === 0) return "{}";
-  return keys
-    .map((k) => {
-      let v = args[k];
-      if (typeof v === "string" && v.length > 60) v = v.slice(0, 60) + "...";
-      return k + "=" + JSON.stringify(v);
-    })
-    .join(", ");
+  return JSON.stringify(args || {});
 }
 
 export class AgentLoop {
@@ -159,7 +153,9 @@ export class AgentLoop {
         continue;
       }
 
+      const t0 = Date.now();
       const result = await tool.run(decision.args || {});
+      const durationMs = Date.now() - t0;
       const obs = result.ok ? result.content : "执行失败：" + (result.error || "未知错误");
 
       // 4. 观察结果写回会话，供下一轮参考
@@ -172,6 +168,7 @@ export class AgentLoop {
         detail: briefArgs(decision.args || {}),
         observation: obs,
         ok: result.ok,
+        durationMs: durationMs,
       });
     }
 

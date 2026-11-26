@@ -35,7 +35,7 @@ export const webFetchTool: Tool = {
     try {
       const res = await fetch(url, {
         headers: { "User-Agent": "agent-harness/1.0" },
-        timeout: 15000,
+        timeout: 8000,
       });
 
       if (!res.ok) {
