@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Agent } from "./core/agent";
 import { getTool, tools, describeTools } from "./core/tools";
+import { listBackends } from "./core/tools/search";
 import { startChat } from "./app/chat";
 import { loadEnv } from "./core/env";
 
@@ -12,7 +13,8 @@ agent-harness —— dsh 最小 core 的命令行入口
 
 用法：
   node dist/cli.js tools                    列出所有已注册的工具
-  node dist/cli.js web-search "关键词" [条数]  调用 web_search 工具
+  node dist/cli.js search-backends          列出多搜索后端及其可用状态
+  node dist/cli.js web-search "关键词" [条数]  调用 web_search 工具（多后端融合）
   node dist/cli.js web-fetch <URL>          调用 web_fetch 工具
   node dist/cli.js run "关键词"              串联演示：先搜索，再抓取第一条结果
   node dist/cli.js agent "任务描述"          用最小 core（Agent + ReAct 循环）自主完成任务
@@ -56,6 +58,14 @@ async function main(): Promise<void> {
   if (cmd === "tools") {
     console.log("已注册工具：" + tools.length + " 个\n");
     console.log(describeTools());
+    return;
+  }
+
+  if (cmd === "search-backends") {
+    console.log("搜索后端（SEARCH_BACKENDS 可配置，默认 tavily,bing）：");
+    for (const b of listBackends()) {
+      console.log("- " + b.name + "  " + (b.available() ? "可用" : "未就绪") + "  " + b.label);
+    }
     return;
   }
 
