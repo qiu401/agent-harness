@@ -3,3 +3,4 @@
 /traces
 .env
 *.log
+agent.cmd
