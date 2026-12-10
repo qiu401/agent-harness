@@ -1,8 +1,9 @@
 import fs from "fs";
+import path from "path";
 import { createRuntime } from "./app/runtime";
 import { startChat } from "./app/chat";
 import { getTool } from "./core/tools";
-import { runAgentLoop } from "./core/agent-loop";
+import { runAgentLoop, LoopStep } from "./core/agent-loop";
 import { searchImages } from "./core/tools/image-search";
 import { downloadImage, openWithSystem } from "./app/image-open";
 
@@ -23,6 +24,68 @@ function resolveMaxSteps(): number {
     return Math.min(Math.floor(raw), 60);
   }
   return 30;
+}
+
+/** 去掉答案里可能残留的决策 JSON，只留纯文本 */
+function plainAnswer(raw: string): string {
+  const text = String(raw || "").trim();
+  if (!text.startsWith("{")) return text;
+
+  try {
+    const obj = JSON.parse(text);
+    if (obj && typeof obj.answer === "string") return obj.answer.trim();
+  } catch {
+    /* 解析失败走下面的正则兜底 */
+  }
+
+  const matched = text.match(/"answer"\s*:\s*"((?:[^"\\]|\\.)*)"/);
+  if (matched) {
+    try {
+      return JSON.parse('"' + matched[1] + '"').trim();
+    } catch {
+      return matched[1];
+    }
+  }
+  return text;
+}
+
+/** 轨迹文本里省略带签名的附件链接，只留编号，避免凭证外泄 */
+function scrubLinks(text: string): string {
+  return String(text || "")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "[$1]")
+    .replace(/\[(附件\s*\d+)\]\([^)]*\)/g, "[$1]");
+}
+
+/** 写本题轨迹文件：每行一个完整对象，seq 连续、turn 从 1 开始 */
+function writeTrace(tracePath: string, prompt: string, steps: LoopStep[], answer: string): void {
+  const turn = 1;
+  let seq = 0;
+  const rows: any[] = [];
+  const now = () => Date.now();
+
+  rows.push({ seq: seq++, turn: turn, time: now(), role: "user", content: scrubLinks(prompt) });
+
+  for (const step of steps) {
+    if (step.thought) {
+      rows.push({ seq: seq++, turn: turn, time: now(), role: "assistant", content: scrubLinks(step.thought) });
+    }
+    if (step.action && step.action.indexOf("tool:") === 0) {
+      rows.push({
+        seq: seq++,
+        turn: turn,
+        time: now(),
+        role: "tool",
+        name: step.action.slice(5),
+        arguments: { raw: step.detail },
+        result: scrubLinks(String(step.observation || "").slice(0, 1500)),
+      });
+    }
+  }
+
+  rows.push({ seq: seq++, turn: turn, time: now(), role: "assistant", content: scrubLinks(answer) });
+
+  const body = rows.map((r) => JSON.stringify(r)).join("\n");
+  fs.writeFileSync(tracePath, body, "utf8");
 }
 
 /** 命令行用法说明 */
@@ -77,12 +140,57 @@ async function main(): Promise<void> {
     });
 
     if (result.ok) {
-      process.stdout.write(result.answer.trim() + "\n");
+      process.stdout.write(plainAnswer(result.answer) + "\n");
       return;
     }
 
     console.error(result.reason || "未能得到答案");
     process.exitCode = 1;
+    return;
+  }
+
+  if (command === "bench") {
+    let baseUrl = "";
+    let apiKey = "";
+    let prompt = "";
+
+    for (let i = 1; i < argv.length; i++) {
+      const item = argv[i];
+      if (item === "--baseurl") {
+        baseUrl = argv[i + 1] || "";
+        i++;
+      } else if (item === "--key") {
+        apiKey = argv[i + 1] || "";
+        i++;
+      } else if (item === "prompt") {
+        prompt = argv.slice(i + 1).join(" ");
+        break;
+      }
+    }
+    if (!prompt) prompt = readStdin().trim();
+
+    if (baseUrl) process.env.LLM_BASE_URL = baseUrl;
+    if (apiKey) process.env.LLM_API_KEY = apiKey;
+
+    const steps: LoopStep[] = [];
+    const result = await runAgentLoop(runtime.session, prompt, {
+      maxSteps: resolveMaxSteps(),
+      onStep: (step) => steps.push(step),
+    });
+
+    const answer = result.ok
+      ? plainAnswer(result.answer)
+      : "无法完成：" + (result.reason || "未知原因");
+
+    const tracePath = path.resolve(process.cwd(), "trace.jsonl");
+    try {
+      writeTrace(tracePath, prompt, steps, answer);
+    } catch (err: any) {
+      process.stderr.write("轨迹写入失败：" + String((err && err.message) || err) + "\n");
+    }
+
+    const payload = { answer: answer, outputs: [] as any[], trace: tracePath };
+    process.stdout.write("<hb_result>\n" + JSON.stringify(payload) + "\n</hb_result>\n");
     return;
   }
 
