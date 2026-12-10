@@ -398,7 +398,8 @@ export const webFetchTool: Tool = {
 
       // 截断策略：有 keyword 时围绕关键词取窗口，无 keyword 时取开头。
       // 财报/公告的关键科目往往在几万字之后，从前截断等于永远拿不到，必须按关键词定位。
-      const maxLen = 4000;
+      // PDF 给更大窗口：一张财务报表连同表头常有数千字符，窗口太窄只会截到半张表。
+      const maxLen = isPdf ? 9000 : 4000;
       const keywordRaw = String(args.keyword || "").trim();
       if (text.length > maxLen && keywordRaw) {
         const kws = keywordRaw.split(/\s+/).filter((k) => k.length >= 2);

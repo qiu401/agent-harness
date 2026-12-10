@@ -56,6 +56,32 @@ export async function chatCompletion(
   config?: Partial<LlmConfig>,
   options?: { jsonMode?: boolean }
 ): Promise<string> {
+  // 网关偶发的 5xx、超时和空响应都靠重试兜住，不要让一次抖动毁掉整道题
+  const maxAttempts = 3;
+  let lastErr: any = null;
+  for (let i = 1; i <= maxAttempts; i++) {
+    try {
+      return await chatCompletionOnce(messages, config, options);
+    } catch (err: any) {
+      lastErr = err;
+      const msg = String((err && err.message) || err);
+      const retryable =
+        /HTTP 5\d\d/.test(msg) ||
+        /内容为空/.test(msg) ||
+        /DSML|工具调用标记/.test(msg) ||
+        /请求失败|fetch failed|timeout|socket|ECONNRESET|ETIMEDOUT/i.test(msg);
+      if (!retryable || i === maxAttempts) throw err;
+      await new Promise((r) => setTimeout(r, 800 * i));
+    }
+  }
+  throw lastErr;
+}
+
+async function chatCompletionOnce(
+  messages: ChatMessage[],
+  config?: Partial<LlmConfig>,
+  options?: { jsonMode?: boolean }
+): Promise<string> {
   const base = loadLlmConfig();
   const cfg: LlmConfig = { ...base, ...config };
 
@@ -138,6 +164,10 @@ export async function chatCompletion(
   if (!content) {
     throw new Error("大模型返回内容为空");
   }
+  // DeepSeek 偶尔会把原生工具调用标记（＜｜DSML｜...＞）当正文吐出来，这种内容不能当答案用
+  if (/DSML|＜｜/.test(content) && !/"action"\s*:/.test(content)) {
+    throw new Error("DSML 工具调用标记混进了正文");
+  }
   return content;
 }
 
@@ -173,6 +203,8 @@ function buildBenchSystemPrompt(toolsDescription: string): string {
     "B2. 财务题必须先锁定题目指定的那份文件，不要用别的文件里的数字顶替。题目说“中期业绩”就只认中期报告/中期业绩公告，题目说“招股书”就只认招股书；IPO 的发售价与配发结果公告、年报、季报里的同名科目金额往往差别很大，一旦拿错文件，数字再精确也是错的。同一科目出现多个候选值时，选与题目指定期间和文件一致的那一个。",
     "B3. 上市开支、股份支付、金融负债公允价值变动这类项目，通常不单列在利润表里，而是作为加回项出现在“经调整净亏损/经调整利润”的调整表中。打开中期报告后先定位“经调整”那张表，用 keyword 参数搜“经调整”或“上市开支”，表内每一行都是一个金额，直接取对应行。几行相加应当等于经调整净亏损，可以据此自查取数是否正确。",
     "B4. 从调整表取数时必须逐字对上标签：题目问“上市开支”就只取标签写着“上市开支”那一行的数字，同一张表里的“股份支付”“金融负债公允价值变动”“其他开支”“汇兑损失”等都只是同期并列项，金额再整齐也不能拿来顶替。看不清标签就换个关键词重新定位，不要用相邻行的数猜。",
+    "B5. 取完数必须做一次算术自查：把调整表里所有加回项的金额相加，总和应当正好等于“期内亏损 − 经调整净亏损”的差额。算不平就说明标签和数字对错了行（PDF 文本化后列会错位），此时重新定位表格并逐行核对，不要直接输出第一个看到的数字。",
+    "B6. 财务表格必须“先抄后取”：在 thought 里把调整表每一行按“标签: 数值”原样抄下来（至少四行），只允许从抄下来的内容里挑标签逐字等于题目科目的那一行。抄写时若发现某行标签与数值对应不上（如标签后面跟的是千位逗号格式的数、或数值比预期大一个量级），说明列错位，要重新用 keyword 定位表格而不是猜。",
     "C2. 溯源题只信“本人接受采访”的报道：找到记者采访本人的那篇（通常写“某某理论的提出者×××告诉记者”“目前是一名××学生”），答案以这篇原文的表述为准。学历照原文写，原文说“大一学生”就写“大一学生（本科在读）”，不要升级成具体大学或学位；也不要把别的博主的经历安到他身上。不要采信“教父”“创始人”这类自称头衔来选择人选。",
     "",
     "## 答案规范（最关键，直接决定得分）",
