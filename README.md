@@ -92,11 +92,14 @@ node dist/cli.js chat
 ```bash
 node dist/cli.js chat                        # 交互式对话
 node dist/cli.js ask "问题"                  # 单轮问答，只输出答案文本（脚本/评测调用）
+node dist/cli.js bench prompt "问题"          # 按评测协议输出 <hb_result> JSON 与轨迹
 node dist/cli.js web-search "关键词" 3        # 直接测搜索
 node dist/cli.js web-fetch "https://..."     # 直接测抓取
 node dist/cli.js tools                       # 列出工具
 node dist/cli.js help                        # 用法
 ```
+
+评测模式（`bench`）与终端对话用两套互不干扰的系统提示词：`bench` 面向机器判分，答案首行即结论、纯文本不带 Markdown、不附链接清单；`chat` 仍是面向人读的详尽回答。题面里若带图片附件，`bench` 会先用 Windows 自带 OCR 把图上的文字读进题干，再开始检索。
 
 交互界面内支持：`/help`、`/tools`、`/history`、`/env`、`/clear`、`exit`。
 
@@ -117,10 +120,16 @@ echo "海南自由贸易港哪天封关" | node dist/cli.js ask
 - 每条结果带 `[来源后端] 标题`、来源域名、发布时间、真实链接、摘要。
 
 **web_fetch**
-- 抓取网页并转成纯文本（去脚本/样式/标签）；
+- 抓取网页并转成纯文本（去脚本/样式/标签）；PDF 走文本层解析，财报与公告能直接读到附注表；
+- 长文档支持 `keyword` 参数：围绕关键词截取上下文，而不是从头砍掉——关键数字往往在几万字之后；
 - 额外提取页面链接（最多 20 条）与图片地址（最多 10 条）；
 - 先剥离 `<script>` / `<style>` / 注释再提取，避免把 JS 模板串误判成链接；
 - 同一域名连续失败 2 次即熔断，避免把步数浪费在打不开的站点上。
+
+**OCR（图片读字）**
+- 评测题常把关键信息画在"索引卡/索引图"里，模型看不见图就只能猜；
+- 用 Windows 自带 `Windows.Media.Ocr` 离线识别，小图先放大两倍，中文逐字间空格做归一化；
+- 识别结果替换掉题面里的图片链接，等价于让纯文本模型"看到"了图。
 
 **image_search**
 - 按关键词取图片地址（Bing 图片结果页解析），下载后直接在终端渲染；
