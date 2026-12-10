@@ -30,6 +30,8 @@ export interface LoopOptions {
   maxSteps?: number;
   /** 每完成一步回调一次，用于界面即时显示 */
   onStep?: (step: LoopStep) => void;
+  /** 提示词风格：chat（终端聊天，默认）/ bench（评测，答案面向机器判分） */
+  profile?: "chat" | "bench";
 }
 
 /** 截断工具观察后再塞进上下文，防止长网页把 token 撑爆 */
@@ -175,7 +177,7 @@ export async function runAgentLoop(
     let raw: string;
 
     try {
-      const systemPrompt = buildSystemPrompt(describeToolsForPrompt());
+      const systemPrompt = buildSystemPrompt(describeToolsForPrompt(), options ? options.profile : undefined);
       raw = await chatCompletion(buildMessages(session, systemPrompt));
     } catch (err: any) {
       const step: LoopStep = {

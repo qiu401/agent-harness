@@ -275,6 +275,9 @@ export const webFetchTool: Tool = {
     "抓取指定 URL 的网页内容并转换为纯文本，同时提取页面中的普通链接和图片地址，适合读取网页正文、收集页面链接或图片 URL",
   parameters: {
     url: "目标网页的完整地址，例如 https://example.com",
+    keyword:
+      "可选。你要在这篇文档里找的关键词（如“上市开支”“answer_count”）。长文档（财报、公告、PDF）一定要填它，" +
+      "工具会围绕该关键词截取上下文，不填则只返回开头部分，关键数字往往在很后面。多个词用空格分隔。",
   },
   async run(args: Record<string, any>): Promise<ToolResult> {
     const url: string = args.url;
@@ -348,12 +351,38 @@ export const webFetchTool: Tool = {
       noteHost(host, true);
 
       const contentType = res.headers.get("content-type") || "";
-      const body = await res.text();
+      const isPdf = /application\/pdf/i.test(contentType) || /\.pdf(\?|#|$)/i.test(url);
+      const body = isPdf ? "" : await res.text();
 
       let text: string;
       let extracted = "";
 
-      if (contentType.indexOf("application/json") !== -1) {
+      if (isPdf) {
+        // 财报/公告基本是 PDF，必须走文本层解析，否则 htmlToText 只会得到乱码
+        try {
+          // @ts-ignore pdf-parse v2 没有类型声明，导出的是 PDFParse 类
+          const { PDFParse } = require("pdf-parse");
+          const buf = new Uint8Array(await res.arrayBuffer());
+          const parser = new PDFParse({ data: buf });
+          const parsed = await parser.getText();
+          text = String(parsed.text || "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n");
+          try {
+            if (parser.destroy) await parser.destroy();
+          } catch {
+            /* 释放资源失败不影响结果 */
+          }
+          if (!text.trim()) {
+            return {
+              ok: false,
+              content: "",
+              error:
+                "这个 PDF 没有可提取的文本层（多为扫描图片型 PDF）。请改用 web_search 的摘要，或换一个 HTML 来源。",
+            };
+          }
+        } catch (err: any) {
+          return { ok: false, content: "", error: "PDF 解析失败：" + String((err && err.message) || err) };
+        }
+      } else if (contentType.indexOf("application/json") !== -1) {
         text = body;
       } else {
         text = htmlToText(body);
@@ -367,8 +396,34 @@ export const webFetchTool: Tool = {
         extracted = formatExtracted(links, images);
       }
 
+      // 截断策略：有 keyword 时围绕关键词取窗口，无 keyword 时取开头。
+      // 财报/公告的关键科目往往在几万字之后，从前截断等于永远拿不到，必须按关键词定位。
       const maxLen = 4000;
-      if (text.length > maxLen) {
+      const keywordRaw = String(args.keyword || "").trim();
+      if (text.length > maxLen && keywordRaw) {
+        const kws = keywordRaw.split(/\s+/).filter((k) => k.length >= 2);
+        let hit = -1;
+        for (const kw of kws) {
+          const idx = text.indexOf(kw);
+          if (idx >= 0) {
+            hit = idx;
+            break;
+          }
+        }
+        if (hit >= 0) {
+          const start = Math.max(0, hit - 800);
+          const end = Math.min(text.length, start + maxLen);
+          text =
+            (start > 0 ? "...(前文已略过 " + start + " 字符)\n" : "") +
+            text.slice(start, end) +
+            (end < text.length ? "\n...(后文还有 " + (text.length - end) + " 字符)" : "");
+        } else {
+          text =
+            "(未找到关键词「" + kws.join(" / ") + "」，以下为开头部分；可换一个更短的词再试)\n" +
+            text.slice(0, maxLen) +
+            "\n...(已截断，原文共 " + text.length + " 字符)";
+        }
+      } else if (text.length > maxLen) {
         text = text.slice(0, maxLen) + "\n...(已截断，原文共 " + text.length + " 字符)";
       }
 
