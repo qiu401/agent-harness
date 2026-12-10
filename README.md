@@ -1,6 +1,6 @@
 # agent-harness
 
-最小 core 的联网智能体骨架：**web_search + web_fetch 两个工具** + **ReAct 循环** + **终端交互界面**。
+最小 core 的联网智能体骨架：**web_search + web_fetch + image_search 三个工具** + **ReAct 循环** + **终端交互界面**。
 TypeScript 实现，编译成 CommonJS，Node.js 直接运行。
 
 ## 一、目录结构
@@ -15,23 +15,29 @@ agent-harness
     ├── cli.ts                        # 命令行入口：chat / web-search / web-fetch / tools / help
     ├── app
     │   ├── runtime.ts                # 装配：加载 .env、注册插件、创建会话
-    │   └── chat.ts                   # 终端界面：颜色、卡框、富文本渲染、交互循环
+    │   ├── chat.ts                   # 终端界面：颜色、卡框、富文本渲染、交互循环
+    │   ├── image-render.ts           # 终端出图：ANSI 24bit 半块字符渲染
+    │   └── image-open.ts             # 系统看图器兜底（非 TTY 或渲染关闭时）
     ├── core
     │   ├── env.ts                    # 极简 .env 解析
     │   ├── plugin-loader.ts          # 插件加载器（插件 = 一组工具）
     │   ├── session/index.ts          # 会话与轨迹落盘 traces/*.jsonl
     │   ├── llm/index.ts              # OpenAI 兼容客户端 + 系统提示词
     │   ├── agent/index.ts            # 决策 JSON 容错解析
-    │   ├── agent-loop/index.ts       # ReAct 循环（最多 10 步，含格式纠正重试）
+    │   ├── agent-loop/index.ts       # ReAct 循环（步数上限可配，默认 30，含格式纠正与收尾）
     │   └── tools
     │       ├── types.ts              # Tool / ToolResult 接口
     │       ├── index.ts              # 工具注册表
     │       ├── web-search.ts         # web_search 工具（时效增强 + 多后端融合）
-    │       ├── web-fetch.ts          # web_fetch 工具（正文 + 链接 + 图片提取）
+    │       ├── web-fetch.ts          # web_fetch 工具（正文 + 链接 + 图片提取 + 域名熔断）
+    │       ├── image-search.ts       # image_search 工具（搜图 → 下载 → 终端渲染）
     │       └── search
     │           ├── types.ts          # SearchBackend / SearchResultItem 等类型
-    │           ├── index.ts          # 融合层：并发聚合、URL 去重、故障转移
+    │           ├── index.ts          # 融合层：并发聚合、URL 去重、相关性打分、故障转移
     │           ├── tavily.ts         # Tavily 后端（需要 API Key）
+    │           ├── bocha.ts          # 博查后端（国内直连，需要 API Key）
+    │           ├── zhipu.ts          # 智谱联网搜索后端（需要 API Key）
+    │           ├── serper.ts         # Serper 后端（Google 结果，需要 API Key）
     │           ├── bing.ts           # Bing 网页后端（免费）
     │           ├── duckduckgo.ts     # DuckDuckGo 后端（免费）
     │           └── html-util.ts      # HTML 去标签与实体解码
@@ -44,6 +50,10 @@ agent-harness
 ## 二、快速开始
 
 ```bash
+# 0. 获取代码
+git clone https://github.com/qiu401/agent-harness.git
+cd agent-harness
+
 # 1. 安装依赖
 npm install
 
@@ -70,6 +80,9 @@ node dist/cli.js chat
 | `SERPER_API_KEY` | Serper（Google 结果）Key | 无 |
 | `SEARCH_STRATEGY` | `merge`（并发聚合）/ `fallback`（主备切换） | `merge` |
 | `TAVILY_API_KEY` | 仅当启用 tavily 后端时需要 | 无 |
+| `MAX_STEPS` | ReAct 最大步数（上限 60） | `30` |
+| `IMAGE_TERMINAL` | 设为 `off` 关闭终端内出图 | 开启 |
+| `LLM_JSON_MODE` | 设为 `off` 关闭 `response_format` 强约束 | 开启 |
 
 > 没有 Tavily Key 时，把 `SEARCH_BACKENDS` 设为 `bing` 即可，完全免费。
 > 换模型供应商只改上面三项，代码不用动。
@@ -86,7 +99,7 @@ node dist/cli.js help                        # 用法
 
 交互界面内支持：`/help`、`/tools`、`/history`、`/env`、`/clear`、`exit`。
 
-## 五、两个工具做了什么
+## 五、三个工具做了什么
 
 **web_search**
 - 自动识别"最新 / 热门 / 榜单 / 排行 / 新闻"等时效性问题，补充当前年份与"最新"；
@@ -98,7 +111,13 @@ node dist/cli.js help                        # 用法
 **web_fetch**
 - 抓取网页并转成纯文本（去脚本/样式/标签）；
 - 额外提取页面链接（最多 20 条）与图片地址（最多 10 条）；
-- 先剥离 `<script>` / `<style>` / 注释再提取，避免把 JS 模板串误判成链接。
+- 先剥离 `<script>` / `<style>` / 注释再提取，避免把 JS 模板串误判成链接；
+- 同一域名连续失败 2 次即熔断，避免把步数浪费在打不开的站点上。
+
+**image_search**
+- 按关键词取图片地址（Bing 图片结果页解析），下载后直接在终端渲染；
+- 用 ANSI 24bit 真彩色 + 半块字符（`▀`）绘制，每行上下两像素，画幅按终端宽度自适应；
+- 非 TTY（管道、重定向）或设置 `IMAGE_TERMINAL=off` 时自动退回"下载 + 系统看图器打开"。
 
 ## 六、搜索后端怎么换（相关性不满意时看这里）
 
@@ -135,23 +154,29 @@ SEARCH_MIN_SCORE=0.35    # 更严格，只留高相关结果
 SEARCH_MIN_SCORE=0        # 关闭过滤，全部返回
 ```
 
-## 七、终端直接弹图片
+## 七、终端直接出图
 
-终端本身能渲染图片的协议（Sixel / iTerm2）兼容性很差，所以这里用最稳的方式：**下载到本地 → 调用系统看图器弹窗**。
+不需要 Sixel / iTerm2 这类兼容性很差的图片协议：程序把图片解码成像素，再用 ANSI 24bit 前景色 + 背景色配合半块字符 `▀`，在普通 SSH 终端里直接画出彩色图像。画幅按终端宽度自适应，非 TTY 环境自动关闭渲染。
 
 交互模式下两条命令：
 
 ```
-/pic 红果短剧 海报          # 搜索图片，下载前 2 张并自动弹出
-/pic 猫咪 3                 # 指定弹出数量（1-5）
-/img https://xxx/a.jpg      # 直接下载这个地址并弹出
+/pic 红果短剧 海报          # 搜索图片，下载前 2 张并直接渲染
+/pic 猫咪 3                 # 指定数量（1-5）
+/img https://xxx/a.jpg      # 直接下载这个地址并渲染
 ```
 
-图片保存在项目下的 `images/` 目录。命令行也可以直接用：
+想看原图时仍会保存到项目下的 `images/` 目录，可以手动打开。命令行也可以直接用：
 
 ```
 node dist/cli.js image-search "红果短剧 海报" 5
 node dist/cli.js img "https://xxx/a.jpg"
+```
+
+关闭终端渲染、退回系统看图器：
+
+```
+IMAGE_TERMINAL=off
 ```
 
 ## 八、常见问题
