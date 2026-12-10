@@ -91,6 +91,7 @@ node dist/cli.js chat
 
 ```bash
 node dist/cli.js chat                        # 交互式对话
+node dist/cli.js ask "问题"                  # 单轮问答，只输出答案文本（脚本/评测调用）
 node dist/cli.js web-search "关键词" 3        # 直接测搜索
 node dist/cli.js web-fetch "https://..."     # 直接测抓取
 node dist/cli.js tools                       # 列出工具
@@ -98,6 +99,13 @@ node dist/cli.js help                        # 用法
 ```
 
 交互界面内支持：`/help`、`/tools`、`/history`、`/env`、`/clear`、`exit`。
+
+`ask` 命令用于被脚本或评测程序调用：问题可以写在参数里，也可以从标准输入传入；标准输出只有答案正文，思考过程、工具调用与状态栏一律不打印；失败时退出码为 1，错误信息走标准错误。
+
+```bash
+node dist/cli.js ask "海南自由贸易港哪天封关"
+echo "海南自由贸易港哪天封关" | node dist/cli.js ask
+```
 
 ## 五、三个工具做了什么
 
