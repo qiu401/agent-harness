@@ -1,43 +1,20 @@
-/**
- * AgentLoop —— 最小 ReAct 循环
- *
- * ReAct = Reason + Act：让模型反复"想一步 → 做一步 → 看结果"，
- * 直到它认为信息足够、给出最终回答为止。这是 dsh 里
- * packages/core/agent-loop 的核心思想，这里做了教学版的最小实现。
- *
- * 一轮循环做四件事：
- *   1. 把 Session 里的历史整理成对话消息，交给 LLM
- *   2. LLM 返回一条决策 JSON（调用工具 或 给出答案）
- *   3. 若决策是调用工具，去工具注册表取出工具、执行、把结果写回 Session
- *   4. 若决策是给答案，结束循环
- */
-import { ChatMessage, LLM } from "../llm";
-import { Session } from "../session";
+import { Session, ChatMessage } from "../session";
+import { chatCompletion, buildSystemPrompt } from "../llm";
+import { parseDecision, stringifyDecision, extractFirstJsonObject } from "../agent";
 import { getTool } from "../tools";
+import { Tool } from "../tools/types";
 
-/** 模型输出的决策结构 */
-export interface AgentDecision {
-  thought: string;
-  action: "tool" | "final";
-  /** action = tool 时有效 */
-  tool?: string;
-  args?: Record<string, any>;
-  /** action = final 时有效 */
-  answer?: string;
-}
-
-/** 循环中每一步的记录，方便 CLI 打印完整轨迹 */
+/** 单步轨迹（供界面渲染与调试） */
 export interface LoopStep {
   index: number;
   thought: string;
-  /** tool:工具名 或 final */
+  /** tool:xxx / final / parse_error / llm_error */
   action: string;
-  /** 工具参数摘要，或最终答案 */
+  /** 工具名或答案摘要 */
   detail: string;
-  /** 工具返回的内容（final 步为空） */
+  /** 工具返回的完整观察（可能很长） */
   observation: string;
   ok: boolean;
-  /** 工具执行耗时（毫秒），final 步为空 */
   durationMs?: number;
 }
 
@@ -45,143 +22,314 @@ export interface LoopResult {
   ok: boolean;
   answer: string;
   steps: LoopStep[];
-  /** 未正常结束时的原因说明 */
   reason?: string;
 }
 
-/**
- * 从模型输出中解析决策 JSON
- * 兼容模型不听话、在 JSON 前后加了说明文字或 ```json 代码块的情况
- */
-export function parseDecision(text: string): AgentDecision | null {
-  const start = text.indexOf("{");
-  const end = text.lastIndexOf("}");
-  if (start === -1 || end === -1 || end <= start) return null;
+export interface LoopOptions {
+  /** 最大工具调用步数，默认 10（格式纠正不计入） */
+  maxSteps?: number;
+  /** 每完成一步回调一次，用于界面即时显示 */
+  onStep?: (step: LoopStep) => void;
+}
 
-  let obj: any;
-  try {
-    obj = JSON.parse(text.slice(start, end + 1));
-  } catch (e) {
-    return null;
+/** 截断工具观察后再塞进上下文，防止长网页把 token 撑爆 */
+export function capObservation(text: string, maxLength?: number): string {
+  const limit = maxLength || 6000;
+  if (text.length <= limit) return text;
+  return text.slice(0, limit) + "\n...(工具观察已截断，原文共 " + text.length + " 字符)";
+}
+
+/**
+ * 把会话历史整理成发给大模型的 messages
+ * tool 角色的消息在多数 OpenAI 兼容服务里需要 tool_call_id，
+ * 这里统一转成 user 文本，兼容性最好。
+ */
+function buildMessages(session: Session, systemPrompt: string): ChatMessage[] {
+  const history = session.getMessages();
+  const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }];
+
+  for (const m of history) {
+    if (m.role === "tool") {
+      messages.push({ role: "user", content: "【工具返回结果】\n" + m.content });
+    } else if (m.role === "system") {
+      continue;
+    } else {
+      messages.push({ role: m.role, content: m.content });
+    }
   }
-  if (!obj || (obj.action !== "tool" && obj.action !== "final")) return null;
+  return messages;
+}
+
+/** 清理模型直接给出的自然语言答案：去掉代码块包裹与常见前缀 */
+function cleanNaturalAnswer(text: string): string {
+  let out = String(text || "").trim();
+  out = out.replace(/^```[a-zA-Z]*\n?/, "").replace(/```\s*$/, "").trim();
+  out = out.replace(/^(最终回答|最终答案|Answer|回答)[:：]\s*/i, "").trim();
+  return out;
+}
+
+/** 判断一段文本是否像可以直接采纳的最终答案（而不是半截思考） */
+function isUsableNaturalAnswer(text: string): boolean {
+  const value = text.trim();
+  if (value.length < 30) return false;
+  if (value.indexOf('"action"') !== -1) return false;
+  if (value.indexOf('"thought"') !== -1) return false;
+  return true;
+}
+
+/** 工具调用失败时的可读错误文本 */
+function errorText(err: any): string {
+  return "工具执行失败：" + String((err && err.message) || err);
+}
+
+/** 延迟引用，避免 tools 与 agent-loop 之间的循环依赖在加载期出问题 */
+function describeToolsForPrompt(): string {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const tools = require("../tools") as typeof import("../tools");
+  return tools.describeTools();
+}
+
+/**
+ * 收到步数上限后的收尾：只允许模型输出最终答案，不允许再调工具。
+ * 这是"跑到第 10 步还没结论"的兜底，避免直接报"执行中断"。
+ */
+async function finalizeAnswer(
+  session: Session,
+  steps: LoopStep[],
+  onStep?: (step: LoopStep) => void
+): Promise<LoopResult> {
+  const startedAt = Date.now();
+
+  session.addMessage(
+    "user",
+    "[收尾指令] 已达到工具调用步数上限。请立即基于上面所有工具返回结果给出最终答案，" +
+      "只输出一个 JSON 对象：{\"thought\":\"...\",\"action\":\"final\",\"answer\":\"...\"}；" +
+      "不要再调用任何工具，不要输出其他内容。对于无法确认的信息，在答案里明确说明无法确认。"
+  );
+
+  try {
+    const raw = await chatCompletion(buildMessages(session, buildSystemPrompt(describeToolsForPrompt())));
+    const parsed = parseDecision(raw);
+
+    let answer = "";
+    if (parsed.decision && parsed.decision.action === "final" && parsed.decision.answer) {
+      answer = parsed.decision.answer;
+    } else {
+      answer = cleanNaturalAnswer(raw);
+    }
+
+    if (answer && answer.length >= 10) {
+      const step: LoopStep = {
+        index: steps.length,
+        thought: "步数已满，进入收尾总结",
+        action: "final",
+        detail: answer.slice(0, 120),
+        observation: answer,
+        ok: true,
+        durationMs: Date.now() - startedAt,
+      };
+      steps.push(step);
+      session.addMessage("assistant", answer);
+      if (onStep) onStep(step);
+      return { ok: true, answer: answer, steps: steps };
+    }
+  } catch {
+    // 收尾调用失败，落回下面的失败返回
+  }
 
   return {
-    thought: String(obj.thought || ""),
-    action: obj.action,
-    tool: obj.tool ? String(obj.tool) : undefined,
-    args: obj.args && typeof obj.args === "object" ? obj.args : {},
-    answer: obj.answer !== undefined ? String(obj.answer) : undefined,
+    ok: false,
+    answer: "",
+    steps: steps,
+    reason: "已达到最大步数且收尾失败，请把问题问得更具体（例如直接指定榜单或年份）。",
   };
 }
 
-/** 把工具参数压成一行 JSON，打印轨迹时用 */
-function briefArgs(args: Record<string, any>): string {
-  return JSON.stringify(args || {});
-}
+/**
+ * ReAct 循环主体
+ * 1. 把历史 + 系统提示词发给模型
+ * 2. 解析决策：tool -> 执行工具并写回会话；final -> 结束
+ * 3. 解析失败时：若模型给的是自然语言答案则直接采纳；否则要求纠正（不占用步数）
+ * 4. 步数用尽后进入收尾，强制模型总结，而不是直接报错
+ */
+export async function runAgentLoop(
+  session: Session,
+  userInput: string,
+  options?: LoopOptions
+): Promise<LoopResult> {
+  const maxSteps = options && options.maxSteps ? options.maxSteps : 30;
+  const onStep = options ? options.onStep : undefined;
 
-export class AgentLoop {
-  private llm: LLM;
-  private session: Session;
-  private maxSteps: number;
+  session.addMessage("user", userInput);
 
-  constructor(llm: LLM, session: Session, maxSteps?: number) {
-    this.llm = llm;
-    this.session = session;
-    this.maxSteps = maxSteps && maxSteps > 0 ? maxSteps : 6;
-  }
+  const steps: LoopStep[] = [];
+  let usedSteps = 0;
+  let formatRetries = 0;
+  let guard = 0;
 
-  /** 执行一次完整任务，返回答案与轨迹 */
-  async run(task: string): Promise<LoopResult> {
-    const steps: LoopStep[] = [];
-    this.session.addMessage("user", task);
+  while (usedSteps < maxSteps) {
+    guard++;
+    if (guard > maxSteps + 6) break;
 
-    for (let i = 0; i < this.maxSteps; i++) {
-      const history = this.session.getHistory();
-      const messages: ChatMessage[] = history.map((m) => ({
-        role: m.role,
-        content: m.content,
-      }));
+    const startedAt = Date.now();
+    let raw: string;
 
-      // 1. 让模型决定下一步
-      const raw = await this.llm.chat(messages);
-      this.session.addMessage("assistant", raw);
-
-      const decision = parseDecision(raw);
-
-      // 模型没按格式输出时，把它的输出直接当作最终答案
-      if (!decision) {
-        steps.push({
-          index: i + 1,
-          thought: "模型输出不是合法决策 JSON，直接作为答案",
-          action: "final",
-          detail: raw.slice(0, 200),
-          observation: "",
-          ok: true,
-        });
-        return { ok: true, answer: raw.trim(), steps: steps };
-      }
-
-      // 2. 模型认为可以作答了
-      if (decision.action === "final") {
-        const answer = decision.answer || "";
-        steps.push({
-          index: i + 1,
-          thought: decision.thought,
-          action: "final",
-          detail: answer.slice(0, 200),
-          observation: "",
-          ok: true,
-        });
-        return { ok: true, answer: answer, steps: steps };
-      }
-
-      // 3. 模型要调用工具
-      const toolName = decision.tool || "";
-      const tool = getTool(toolName);
-      if (!tool) {
-        const obs = "工具不存在：" + toolName + "（可用工具：" + this.listToolNames() + "）";
-        this.session.addMessage("tool", "[error] " + obs);
-        steps.push({
-          index: i + 1,
-          thought: decision.thought,
-          action: "tool:" + toolName,
-          detail: briefArgs(decision.args || {}),
-          observation: obs,
-          ok: false,
-        });
-        continue;
-      }
-
-      const t0 = Date.now();
-      const result = await tool.run(decision.args || {});
-      const durationMs = Date.now() - t0;
-      const obs = result.ok ? result.content : "执行失败：" + (result.error || "未知错误");
-
-      // 4. 观察结果写回会话，供下一轮参考
-      this.session.addMessage("tool", "[" + tool.name + "] " + obs);
-
-      steps.push({
-        index: i + 1,
-        thought: decision.thought,
-        action: "tool:" + tool.name,
-        detail: briefArgs(decision.args || {}),
-        observation: obs,
-        ok: result.ok,
-        durationMs: durationMs,
-      });
+    try {
+      const systemPrompt = buildSystemPrompt(describeToolsForPrompt());
+      raw = await chatCompletion(buildMessages(session, systemPrompt));
+    } catch (err: any) {
+      const step: LoopStep = {
+        index: steps.length,
+        thought: "",
+        action: "llm_error",
+        detail: "",
+        observation: errorText(err),
+        ok: false,
+        durationMs: Date.now() - startedAt,
+      };
+      steps.push(step);
+      if (onStep) onStep(step);
+      return { ok: false, answer: "", steps: steps, reason: errorText(err) };
     }
 
-    return {
-      ok: false,
-      answer: "",
-      steps: steps,
-      reason: "超过最大步数 " + this.maxSteps + " 仍未得到最终答案",
+    const parsed = parseDecision(raw);
+
+    // ---- 解析失败：先判断是不是模型直接说了人话（不占用步数）----
+    if (!parsed.decision) {
+      const hasJson = extractFirstJsonObject(raw) !== null;
+      const natural = cleanNaturalAnswer(raw);
+
+      if (!hasJson && isUsableNaturalAnswer(natural)) {
+        const step: LoopStep = {
+          index: steps.length,
+          thought: "模型直接给出最终回答",
+          action: "final",
+          detail: natural.slice(0, 120),
+          observation: natural,
+          ok: true,
+          durationMs: Date.now() - startedAt,
+        };
+        steps.push(step);
+        session.addMessage("assistant", natural);
+        if (onStep) onStep(step);
+        return { ok: true, answer: natural, steps: steps };
+      }
+
+      formatRetries++;
+      const step: LoopStep = {
+        index: steps.length,
+        thought: "",
+        action: "parse_error",
+        detail: parsed.reason || "决策 JSON 解析失败",
+        observation: raw.slice(0, 400),
+        ok: false,
+        durationMs: Date.now() - startedAt,
+      };
+      steps.push(step);
+      if (onStep) onStep(step);
+
+      // 连续多次纠正无效 -> 直接进入收尾，不要空转到步数上限
+      if (formatRetries > 2) {
+        return finalizeAnswer(session, steps, onStep);
+      }
+
+      session.addMessage("assistant", raw.slice(0, 800));
+      session.addMessage(
+        "user",
+        "[格式纠正] 你上一轮没有输出合法的单个决策 JSON。请严格只输出一个 JSON 对象，" +
+          '格式为 {"thought":"...","action":"tool","tool":"web_search","args":{"query":"..."}} ' +
+          '或 {"thought":"...","action":"final","answer":"..."}。不要输出多个 JSON，不要输出代码块，不要输出解释文字。'
+      );
+      continue;
+    }
+
+    const decision = parsed.decision;
+
+    // ---- 最终答案 ----
+    if (decision.action === "final") {
+      const answer = decision.answer || "";
+      const step: LoopStep = {
+        index: steps.length,
+        thought: decision.thought || "",
+        action: "final",
+        detail: answer.slice(0, 120),
+        observation: answer,
+        ok: true,
+        durationMs: Date.now() - startedAt,
+      };
+      steps.push(step);
+      session.addMessage("assistant", stringifyDecision(decision));
+      if (onStep) onStep(step);
+      return { ok: true, answer: answer, steps: steps };
+    }
+
+    // ---- 工具调用（这一步才真正消耗步数）----
+    usedSteps++;
+    const toolName = decision.tool || "";
+    const tool: Tool | undefined = getTool(toolName);
+
+    if (!tool) {
+      const observation = "工具不存在：" + toolName + "。当前可用工具如下：\n" + describeToolsForPrompt();
+      const step: LoopStep = {
+        index: steps.length,
+        thought: decision.thought || "",
+        action: "tool:" + toolName,
+        detail: JSON.stringify(decision.args || {}).slice(0, 120),
+        observation: observation,
+        ok: false,
+        durationMs: Date.now() - startedAt,
+      };
+      steps.push(step);
+      session.addMessage("assistant", stringifyDecision(decision));
+      session.addMessage("tool", observation);
+      if (onStep) onStep(step);
+      continue;
+    }
+
+    const args = decision.args || {};
+    session.addMessage("assistant", stringifyDecision(decision));
+
+    let result: { ok: boolean; content: string; error?: string };
+    try {
+      result = await tool.run(args);
+    } catch (err: any) {
+      result = { ok: false, content: "", error: errorText(err) };
+    }
+
+    const detail =
+      typeof args.query === "string"
+        ? args.query
+        : typeof args.url === "string"
+        ? args.url
+        : JSON.stringify(args).slice(0, 120);
+    const observationText = result.ok ? result.content : "工具返回错误：" + (result.error || "未知错误");
+
+    const step: LoopStep = {
+      index: steps.length,
+      thought: decision.thought || "",
+      action: "tool:" + toolName,
+      detail: detail,
+      observation: observationText,
+      ok: result.ok,
+      durationMs: Date.now() - startedAt,
     };
+    steps.push(step);
+    if (onStep) onStep(step);
+
+    session.addMessage("tool", capObservation(toolName + " 的返回结果：\n" + observationText));
+
+    // 步数快用完时强制收尾，避免把剩余步数全耗在无效重试上
+    const remaining = maxSteps - usedSteps;
+    if (remaining <= 3 && remaining > 0) {
+      session.addMessage(
+        "user",
+        "[步数预警] 只剩 " + remaining + " 步。从现在起不要再尝试新的网址、镜像、代理或新的关键词，" +
+          "必须立刻用已经拿到的信息给出最终答案（action=final）。" +
+          "信息不完整就如实写明哪一部分无法确认，绝对不要为了补细节继续调工具。"
+      );
+    }
   }
 
-  private listToolNames(): string {
-    const { tools } = require("../tools");
-    return tools.map((t: any) => t.name).join(" / ");
-  }
+  // ---- 正常步数用尽：收尾总结 ----
+  return finalizeAnswer(session, steps, onStep);
 }

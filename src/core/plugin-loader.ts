@@ -1,41 +1,38 @@
-/**
- * PluginLoader —— preset 插件管理器
- *
- * 对照 dsh 的 preset 机制：每个插件是一个独立模块，只声明
- * "我叫什么、我提供哪些工具"；插件管理器负责把所有插件的工具
- * 汇总注册成一张表，agent-loop 按工具名从这张表里分发调用。
- *
- * 这样新增一个工具时，只需要在 plugins/ 下加一个插件文件并登记，
- * 不用改动 agent / agent-loop 这些核心代码。
- */
 import { Tool } from "./tools/types";
 
-/** 一个 preset 插件：名字 + 它名下的工具列表 */
+/**
+ * 预设插件：
+ * 一个插件就是一组工具的打包单元，插件本身不实现搜索/抓取逻辑，
+ * 真正的工具实现放在 core/tools 下，插件只做注册与归类。
+ */
 export interface PresetPlugin {
   name: string;
+  description: string;
   tools: Tool[];
 }
 
+/** 插件加载器：把预设插件里的工具汇总成一张注册表 */
 export class PluginLoader {
-  private plugins: PresetPlugin[] = [];
-  private toolMap = new Map<string, Tool>();
+  private toolMap: Map<string, Tool> = new Map();
+  private pluginNames: string[] = [];
 
-  /** 注册一个插件，把它名下的工具收进注册表 */
-  register(plugin: PresetPlugin): void {
-    this.plugins.push(plugin);
-    for (const t of plugin.tools) {
-      this.toolMap.set(t.name, t);
+  /** 注册一批预设插件（同名工具只注册一次，先到先得） */
+  registerAll(presets: PresetPlugin[]): void {
+    for (const preset of presets) {
+      if (this.pluginNames.indexOf(preset.name) === -1) {
+        this.pluginNames.push(preset.name);
+      }
+      for (const tool of preset.tools) {
+        if (!this.toolMap.has(tool.name)) {
+          this.toolMap.set(tool.name, tool);
+        }
+      }
     }
   }
 
-  /** 批量注册插件清单 */
-  registerAll(plugins: PresetPlugin[]): void {
-    for (const p of plugins) this.register(p);
-  }
-
-  /** 按名称取工具，找不到返回 undefined */
-  getTool(name: string): Tool | undefined {
-    return this.toolMap.get(name);
+  /** 已加载的插件名 */
+  listPlugins(): string[] {
+    return this.pluginNames.slice();
   }
 
   /** 全部已注册工具 */
@@ -43,20 +40,20 @@ export class PluginLoader {
     return Array.from(this.toolMap.values());
   }
 
-  /** 已注册插件名列表 */
-  listPluginNames(): string[] {
-    return this.plugins.map((p) => p.name);
+  /** 按名字取工具 */
+  getTool(name: string): Tool | undefined {
+    return this.toolMap.get(name);
   }
 
-  /** 生成给大模型看的工具清单文本 */
+  /** 生成给大模型看的工具清单 */
   describeTools(): string {
     return this.listTools()
-      .map((t) => {
-        const params = Object.entries(t.parameters)
-          .map(([k, v]) => `    ${k}: ${v}`)
-          .join("\n");
-        return `- ${t.name}: ${t.description}\n  参数:\n${params}`;
+      .map((tool) => {
+        const params = Object.entries(tool.parameters)
+          .map(([key, desc]) => key + "（" + desc + "）")
+          .join("、");
+        return "- " + tool.name + "：" + tool.description + "\n  参数：" + params;
       })
-      .join("\n\n");
+      .join("\n");
   }
 }

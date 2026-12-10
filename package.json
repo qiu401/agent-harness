@@ -1,14 +1,17 @@
 {
   "name": "agent-harness",
   "version": "1.0.0",
-  "description": "dsh 最小 core 部分实现",
+  "description": "dsh 最小 core 实现：web-search / web-fetch + ReAct Agent + 终端 TUI",
   "main": "dist/cli.js",
   "scripts": {
     "build": "tsc --outDir dist",
-    "start": "node dist/cli.js"
+    "start": "node dist/cli.js",
+    "chat": "node dist/cli.js chat"
   },
   "dependencies": {
-    "node-fetch": "2.7.0"
+    "jpeg-js": "^0.4.4",
+    "node-fetch": "2.7.0",
+    "pngjs": "^7.0.0"
   },
   "devDependencies": {
     "@types/node": "14.18.63",

@@ -1,243 +1,181 @@
-/**
- * LLM 层 —— agent-loop 的"大脑"
- *
- * 这一层只做一件事：接收对话历史，返回一段决策文本。
- * 决策文本是固定格式的 JSON，agent-loop 解析后决定下一步动作：
- *
- *   {"thought":"...", "action":"tool", "tool":"web_search", "args":{...}}
- *   {"thought":"...", "action":"final", "answer":"..."}
- *
- * 这里提供两种实现：
- *   RuleBasedLLM          —— 不依赖任何 API Key，用规则模拟模型决策（默认可用）
- *   OpenAICompatibleLLM   —— 有 Key 时接真实模型（OpenAI / DeepSeek 等兼容接口）
- */
-
-export type ChatRole = "system" | "user" | "assistant" | "tool";
-
-export interface ChatMessage {
-  role: ChatRole;
-  content: string;
-}
-
-/** 所有模型实现的统一接口 */
-export interface LLM {
-  /** 模型名称，打印轨迹时显示 */
-  readonly name: string;
-  /** 输入对话历史，输出决策文本 */
-  chat(messages: ChatMessage[]): Promise<string>;
-}
-
-/** 从工具观察结果里提取第一条链接（web_search 的输出格式为"链接：xxx"） */
-function extractFirstUrl(text: string): string {
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    const idx = lines[i].indexOf("链接：");
-    if (idx !== -1) {
-      const url = lines[i].slice(idx + 3).trim();
-      if (url.indexOf("http") === 0) return url;
-    }
-  }
-  return "";
-}
-
-/** 取正文开头作为摘要，去掉工具名前缀 */
-function summarize(observation: string, limit: number): string {
-  // 去掉行首的 "[web_fetch] " / "[web_search] " 工具前缀
-  let body = observation.replace(/^\[[a-z_]+\]\s*/, "");
-  // 去掉工具在末尾追加的 "(已截断，原文共 N 字符)" 提示
-  const cut = body.indexOf("...(已截断");
-  if (cut !== -1) body = body.slice(0, cut);
-  body = body.trim();
-  if (body.length <= limit) return body;
-  return body.slice(0, limit) + "……（后文省略）";
-}
+import fetch from "node-fetch";
+import { ChatMessage, ChatRole } from "../session";
 
 /**
- * 规则式 LLM：用"如果……就……"的规则模拟大模型的决策过程
- * 不需要 API Key，能在任何环境跑通，用来演示 ReAct 循环的形状
+ * 大模型客户端（OpenAI 兼容 /chat/completions 接口）
+ *
+ * 通过环境变量配置：
+ *   LLM_API_KEY  必填
+ *   LLM_BASE_URL 默认 https://api.deepseek.com
+ *   LLM_MODEL    默认 deepseek-chat
+ * 换供应商只改这三项，代码不用动（原生 DeepSeek、智谱、中转网关都兼容）。
  */
-export class RuleBasedLLM implements LLM {
-  readonly name = "rule-based";
 
-  async chat(messages: ChatMessage[]): Promise<string> {
-    // 1. 找到本次任务（最后一条用户消息）
-    let task = "";
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "user") {
-        task = messages[i].content;
-        break;
-      }
-    }
+export { ChatMessage, ChatRole };
 
-    // 2. 收集"本轮"的工具观察
-    // 多轮对话时历史里还留着上一轮的 tool 消息。如果把它们也算进来，
-    // 本轮一开口就会以为"已经有正文了"，直接跳过搜索去作答。
-    // 所以只取最后一条 user 消息之后的部分。
-    let lastUserIdx = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === "user") {
-        lastUserIdx = i;
-        break;
-      }
-    }
-    const observations: string[] = [];
-    for (let i = lastUserIdx + 1; i < messages.length; i++) {
-      if (messages[i].role === "tool") observations.push(messages[i].content);
-    }
-
-    // 3. 本轮还没有拿到任何资料
-    if (observations.length === 0) {
-      // 3.1 多轮追问：历史里已经有上一轮抓到的东西
-      //     直接引用作答，不要又去搜一遍——这正是 Session 存在的意义
-      const earlierTools: ChatMessage[] = [];
-      for (let i = 0; i < messages.length; i++) {
-        if (messages[i].role === "tool") earlierTools.push(messages[i]);
-      }
-      if (earlierTools.length > 0) {
-        const last = earlierTools[earlierTools.length - 1];
-        return JSON.stringify({
-          thought: "本轮没有新的检索需求，直接基于上一轮已获取的资料作答",
-          action: "final",
-          answer: summarize(last.content, 600),
-        });
-      }
-
-      // 3.2 首次提问：先搜索
-      return JSON.stringify({
-        thought: "我还没有任何资料，先用 web_search 检索关键词「" + task + "」",
-        action: "tool",
-        tool: "web_search",
-        args: { query: task, limit: 3 },
-      });
-    }
-
-    // 4. 已有搜索结果但还没抓正文 —— 抓第一条链接
-    const searchObs = observations.filter((o) => o.indexOf("[web_search]") === 0);
-    const fetchObs = observations.filter((o) => o.indexOf("[web_fetch]") === 0);
-
-    if (searchObs.length > 0 && fetchObs.length === 0) {
-      const url = extractFirstUrl(searchObs[0]);
-      if (url) {
-        return JSON.stringify({
-          thought: "搜索结果里第一条链接最相关，用 web_fetch 抓取正文",
-          action: "tool",
-          tool: "web_fetch",
-          args: { url: url },
-        });
-      }
-      return JSON.stringify({
-        thought: "搜索结果里没有可用链接，只能依据标题和摘要作答",
-        action: "final",
-        answer: summarize(searchObs[0], 500),
-      });
-    }
-
-    // 5. 已经有正文 —— 总结作答
-    if (fetchObs.length > 0) {
-      return JSON.stringify({
-        thought: "已经拿到正文，信息足够，可以给出最终回答",
-        action: "final",
-        answer: summarize(fetchObs[0], 600),
-      });
-    }
-
-    // 6. 兜底
-    return JSON.stringify({
-      thought: "没有可用信息，直接作答",
-      action: "final",
-      answer: "没有检索到有效内容。",
-    });
-  }
+export interface LlmConfig {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+  temperature: number;
 }
 
-/**
- * OpenAI 兼容接口的 LLM 实现
- * 适用于 OpenAI、DeepSeek、以及任何实现了 /chat/completions 的服务
- * 需要设置环境变量：LLM_API_KEY（必填）、LLM_BASE_URL（可选）、LLM_MODEL（可选）
- */
-export class OpenAICompatibleLLM implements LLM {
-  readonly name: string;
-  private apiKey: string;
-  private baseUrl: string;
-  private model: string;
-  private systemPrompt: string;
+interface ChatCompletionResponse {
+  choices?: Array<{ message?: { content?: string } }>;
+  error?: { message?: string };
+}
 
-  constructor(opts: {
-    apiKey: string;
-    baseUrl?: string;
-    model?: string;
-    systemPrompt?: string;
-  }) {
-    this.apiKey = opts.apiKey;
-    this.baseUrl = opts.baseUrl || "https://api.deepseek.com/v1";
-    this.model = opts.model || "deepseek-chat";
-    this.name = "openai-compatible:" + this.model;
-    this.systemPrompt =
-      opts.systemPrompt ||
-      [
-        "你是一个会使用工具的助手。每一步只能输出一个 JSON 对象，不要输出任何多余文字。",
-        '需要调用工具时输出：{"thought":"你的思考","action":"tool","tool":"工具名","args":{参数}}',
-        '可以作答时输出：{"thought":"你的思考","action":"final","answer":"最终回答"}',
-        "可用工具：web_search（参数 query、limit）、web_fetch（参数 url）。",
-        "拿到足够信息后必须输出 final，不要无限调用工具。",
-      ].join("\n");
+/** 从环境变量读取配置，缺 Key 时抛错并给出明确指引 */
+export function loadLlmConfig(): LlmConfig {
+  const apiKey = process.env.LLM_API_KEY || "";
+  const baseUrl = (process.env.LLM_BASE_URL || "https://api.deepseek.com").replace(/\/+$/, "");
+  const model = process.env.LLM_MODEL || "deepseek-chat";
+
+  if (!apiKey) {
+    throw new Error(
+      "缺少 LLM_API_KEY：请在项目根目录创建 .env 并填写 LLM_API_KEY / LLM_BASE_URL / LLM_MODEL"
+    );
   }
 
-  async chat(messages: ChatMessage[]): Promise<string> {
-    // 延迟 require，避免没有配置 Key 时也加载网络库
-    const fetch = require("node-fetch");
-    const body = {
-      model: this.model,
-      messages: [{ role: "system", content: this.systemPrompt }].concat(
-        messages.map((m) => {
-          // 兼容 OpenAI 接口：tool 角色消息必须带 tool_call_id（关联原生 tool_calls）。
-          // 我们是文本协议、没有原生 tool_calls，所以把工具观察降级为 user 角色并加标记，
-          // 避免服务端反序列化时报 missing tool_call_id。
-          if (m.role === "tool") {
-            return { role: "user" as const, content: "[工具观察] " + m.content };
-          }
-          return { role: m.role, content: m.content };
-        })
-      ),
-      temperature: 0,
-    };
+  const temperatureRaw = Number(process.env.LLM_TEMPERATURE);
+  const temperature = isFinite(temperatureRaw) ? temperatureRaw : 0.3;
 
-    const res = await fetch(this.baseUrl.replace(/\/$/, "") + "/chat/completions", {
+  return { apiKey, baseUrl, model, temperature };
+}
+
+/** 拼接成 /chat/completions 的完整地址，兼容带或不带 /v1 的 Base URL */
+function endpoint(baseUrl: string): string {
+  if (/\/chat\/completions$/.test(baseUrl)) return baseUrl;
+  if (/\/v\d+$/.test(baseUrl)) return baseUrl + "/chat/completions";
+  return baseUrl + "/chat/completions";
+}
+
+/** 调用一次对话补全，返回纯文本回复 */
+export async function chatCompletion(
+  messages: ChatMessage[],
+  config?: Partial<LlmConfig>,
+  options?: { jsonMode?: boolean }
+): Promise<string> {
+  const base = loadLlmConfig();
+  const cfg: LlmConfig = { ...base, ...config };
+
+  // 让模型接口层强制输出 JSON 对象，比只靠提示词约束可靠得多；中转不支持时可用 LLM_JSON_MODE=off 关掉
+  const jsonMode =
+    (options && options.jsonMode === false ? false : true) &&
+    String(process.env.LLM_JSON_MODE || "on").toLowerCase() !== "off";
+
+  const send = async (useJsonMode: boolean) => {
+    const res = await fetch(endpoint(cfg.baseUrl), {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: "Bearer " + this.apiKey,
+        Authorization: "Bearer " + cfg.apiKey,
       },
-      body: JSON.stringify(body),
-      timeout: 30000,
+      body: JSON.stringify(
+        useJsonMode
+          ? {
+              model: cfg.model,
+              messages,
+              temperature: cfg.temperature,
+              stream: false,
+              response_format: { type: "json_object" },
+            }
+          : {
+              model: cfg.model,
+              messages,
+              temperature: cfg.temperature,
+              stream: false,
+            }
+      ),
+      timeout: 60000,
     });
+    const raw = await res.text();
+    return { res: res, raw: raw };
+  };
 
-    if (!res.ok) {
-      const errBody = await res.text();
-      const roles = body.messages.map((m) => m.role).join(",");
+  let attempt = await send(jsonMode);
+
+  // 部分中转网关不认 response_format，自动降级重试一次，避免演示时莫名 400
+  if (jsonMode && !attempt.res.ok && (attempt.res.status === 400 || attempt.res.status === 422)) {
+    attempt = await send(false);
+  }
+
+  const res = attempt.res;
+  const raw = attempt.raw;
+
+  if (!res.ok) {
+    let detail = raw.slice(0, 300);
+    try {
+      const parsed = JSON.parse(raw) as ChatCompletionResponse;
+      if (parsed.error && parsed.error.message) detail = parsed.error.message;
+    } catch {
+      // 保留原始文本片段
+    }
+    if (res.status === 402) {
       throw new Error(
-        "LLM 请求失败：" + res.status + " " + res.statusText +
-        " | messages=[" + roles + "] | " + errBody
+        "模型账号余额不足（HTTP 402）：到 " + (process.env.LLM_BASE_URL || "api.deepseek.com") +
+          " 对应的平台控制台充值，或换一个有额度的 Key / 模型"
       );
     }
-
-    const data = await res.json();
-    if (!data.choices || !data.choices[0] || !data.choices[0].message) {
-      throw new Error("LLM 返回格式异常");
+    if (res.status === 401 || res.status === 403) {
+      throw new Error("模型 API Key 无效或无权限（HTTP " + res.status + "）：检查 .env 里的 LLM_API_KEY");
     }
-    return data.choices[0].message.content;
+    if (res.status === 429) {
+      throw new Error("模型接口限流（HTTP 429）：等几秒再问一次");
+    }
+    throw new Error("大模型接口返回 HTTP " + res.status + "：" + detail);
   }
+
+  let data: ChatCompletionResponse;
+  try {
+    data = JSON.parse(raw) as ChatCompletionResponse;
+  } catch {
+    throw new Error("大模型返回的不是合法 JSON：" + raw.slice(0, 200));
+  }
+
+  const content = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message.content : "";
+
+  if (!content) {
+    throw new Error("大模型返回内容为空");
+  }
+  return content;
 }
 
-/** 根据环境变量选择实现：有 LLM_API_KEY 就用真模型，否则退回规则式 */
-export function createLLM(): LLM {
-  const apiKey = process.env.LLM_API_KEY;
-  if (apiKey) {
-    return new OpenAICompatibleLLM({
-      apiKey: apiKey,
-      baseUrl: process.env.LLM_BASE_URL,
-      model: process.env.LLM_MODEL,
-    });
-  }
-  return new RuleBasedLLM();
+/** 构造系统提示词：注入当前日期、工具清单与决策协议 */
+export function buildSystemPrompt(toolsDescription: string): string {
+  const today = new Date().toISOString().slice(0, 10);
+  const year = today.slice(0, 4);
+
+  const lines: string[] = [
+    "你是运行在终端里的联网智能体（agent-harness），通过 ReAct 循环调用工具回答问题。",
+    "当前日期：" + today + "（所有“最新 / 最近 / 今年 / 本月”等表述都以这一天为基准）。",
+    "",
+    "## 决策协议（必须严格遵守）",
+    "- 每一轮只输出一个 JSON 对象，不要输出多个 JSON，不要输出 Markdown 代码块，不要输出 JSON 以外的任何文字。",
+    '- 调用工具：{"thought":"思考","action":"tool","tool":"web_search","args":{"query":"关键词","limit":5}}',
+    '- 给出答案：{"thought":"思考","action":"final","answer":"完整回答"}',
+    "- tool 只能是下列已注册工具之一；args 必须是合法 JSON 对象。",
+    "",
+    "## 可用工具",
+    toolsDescription,
+    "",
+    "## 检索纪律（重要）",
+    "1. 涉及时效、热门、榜单、排名、价格、赛程、新闻、政策、人物近况的问题，必须先检索，不能仅凭记忆作答。",
+    "2. 至少使用 1-2 组不同关键词检索，例如“主题 " + year + " 最新”“主题 官方 榜单”，避免只搜一次就下结论。",
+    "3. 摘要不足以支撑结论时，用 web_fetch 抓取排名前 1-3 个权威页面读取正文。",
+    "4. 链接必须原样使用工具返回的真实 URL，绝对不能自己编造、拼接或猜测链接。",
+    "5. 工具失败或结果为空时，换关键词重试一次；仍然拿不到就如实说明无法确认，不要编造。遇到 403/401/429 表示该站点拦截了程序访问，必须立刻放弃这个站点、改用搜索结果里的摘要作答，绝对不要在同一网址上反复重试、也不要换镜像硬试。",
+    "6. 不要用 web_fetch 抓搜索引擎结果页（如 bing.com/search?q=...、google、baidu 的搜索地址），那是搜索入口不是内容页；要读正文就抓 web_search 返回的具体文章链接。",
+    "7. 同一类工具最多调用 3-4 次，信息够用就立刻给答案，不要反复抓同一站点。",
+    "8. 用户想看图片（“给我图”“找张图”“长什么样”“角色图片”）时，必须调用 image_search，它会直接把图显示在终端；不要用 web_search 搜索图文网页再把链接丢给用户，也不要试图从百科页面里扒图片地址。",
+    "",
+    "## 回答规范",
+    "- 结论先行：先给一句明确结论，再分点展开依据。",
+    "- 结构清晰：用“1. 2. 3.”分点，不要输出 Markdown 星号标题、不要输出工具原始日志或 JSON。",
+    "- 说明时效：涉及实时数据时写明“截至 " + today + " 检索”，并区分【已核实】【仅摘要】【无法确认】。",
+    "- 末尾附“参考来源”，每行一条：标题 + 真实链接。",
+    "- 回答要全面：覆盖定义、现状、数据、影响或建议，不要只说一两句敷衍。",
+  ];
+
+  return lines.join("\n");
 }

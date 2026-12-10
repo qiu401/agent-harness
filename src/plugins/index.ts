@@ -1,12 +1,15 @@
-import { PresetPlugin } from "../core/plugin-loader";
+import { PluginLoader, PresetPlugin } from "../core/plugin-loader";
 import { webSearchPlugin } from "./web-search";
 import { webFetchPlugin } from "./web-fetch";
 
-/**
- * 预置插件清单（presets）
- *
- * 对照 dsh 的 preset 管理：所有内置插件在这里集中登记，
- * 插件管理器启动时一次性加载。以后新增工具，只需新建一个插件
- * 文件并追加到这个数组，agent 核心代码不用动。
- */
-export const presets: PresetPlugin[] = [webSearchPlugin, webFetchPlugin];
+/** 全部预设插件（按顺序加载，顺序也决定工具清单展示顺序） */
+export const PRESET_PLUGINS: PresetPlugin[] = [webSearchPlugin, webFetchPlugin];
+
+/** 创建已注册全部预设插件的加载器 */
+export function createLoader(): PluginLoader {
+  const loader = new PluginLoader();
+  loader.registerAll(PRESET_PLUGINS);
+  return loader;
+}
+
+export { webSearchPlugin, webFetchPlugin };

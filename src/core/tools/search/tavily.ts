@@ -1,11 +1,11 @@
 import fetch from "node-fetch";
-import { SearchBackend, SearchResultItem } from "./types";
+import { SearchBackend, SearchResultItem, SearchOptions } from "./types";
 
-/** Tavily 单条搜索结果（仅声明用到的字段） */
 interface TavilyItem {
   title?: string;
   url?: string;
   content?: string;
+  published_date?: string;
 }
 
 interface TavilyResponse {
@@ -14,9 +14,7 @@ interface TavilyResponse {
 
 /**
  * Tavily 搜索后端（需要 TAVILY_API_KEY）
- *
- * 原 web-search.ts 中的 Tavily 调用逻辑原样迁移到这里，
- * 只是实现了统一的 SearchBackend 接口，便于和其他后端融合。
+ * 支持 days 时效参数：命中时切换 news 主题，只返回近期结果。
  */
 export const tavilyBackend: SearchBackend = {
   name: "tavily",
@@ -26,21 +24,29 @@ export const tavilyBackend: SearchBackend = {
     return !!process.env.TAVILY_API_KEY;
   },
 
-  async search(query: string, limit: number): Promise<SearchResultItem[]> {
+  async search(query: string, limit: number, options?: SearchOptions): Promise<SearchResultItem[]> {
     const apiKey = process.env.TAVILY_API_KEY;
     if (!apiKey) {
       throw new Error("未配置 TAVILY_API_KEY 环境变量");
     }
 
+    const days = options && options.days && options.days > 0 ? Math.min(Math.floor(options.days), 365) : undefined;
+    const requestBody: Record<string, unknown> = {
+      api_key: apiKey,
+      query: query,
+      search_depth: days ? "advanced" : "basic",
+      max_results: limit,
+    };
+
+    if (days) {
+      requestBody.topic = "news";
+      requestBody.days = days;
+    }
+
     const res = await fetch("https://api.tavily.com/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        api_key: apiKey,
-        query: query,
-        search_depth: "basic",
-        max_results: limit,
-      }),
+      body: JSON.stringify(requestBody),
       timeout: 15000,
     });
 
@@ -55,6 +61,7 @@ export const tavilyBackend: SearchBackend = {
         url: it.url || "",
         content: it.content || "",
         source: "tavily",
+        publishedAt: it.published_date || undefined,
       }))
       .filter((it) => !!it.url);
   },

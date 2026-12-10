@@ -9,10 +9,8 @@ const UA =
 
 /**
  * DuckDuckGo HTML 搜索后端（免费，无需 API Key）
- *
- * 抓取 html.duckduckgo.com 的轻量结果页，解析 result__a 标题链接
- * 与 result__snippet 摘要；跳转链接 /l/?uddg=... 会被还原成真实 URL。
- * 部分网络环境无法访问该域名，失败时由融合层自动跳过。
+ * 解析 result__a 标题链接与 result__snippet 摘要；
+ * 跳转链接 /l/?uddg=... 会被还原成真实 URL。
  */
 export const duckduckgoBackend: SearchBackend = {
   name: "duckduckgo",
@@ -40,16 +38,11 @@ export const duckduckgoBackend: SearchBackend = {
 
     const html = await res.text();
 
-    // 先收集所有标题锚点及其在 HTML 中的位置
     const anchors: { href: string; title: string; index: number }[] = [];
     const anchorRe = /<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/gi;
     let m: RegExpExecArray | null;
     while ((m = anchorRe.exec(html)) !== null) {
-      anchors.push({
-        href: decodeEntities(m[1]),
-        title: cleanText(m[2]),
-        index: m.index,
-      });
+      anchors.push({ href: decodeEntities(m[1]), title: cleanText(m[2]), index: m.index });
     }
 
     const items: SearchResultItem[] = [];
@@ -58,16 +51,13 @@ export const duckduckgoBackend: SearchBackend = {
       const windowEnd = i + 1 < anchors.length ? anchors[i + 1].index : html.length;
       const windowHtml = html.slice(a.index, windowEnd);
 
-      // 还原 /l/?uddg= 跳转链接
       let url = a.href;
       try {
         const u = new URL(url, "https://html.duckduckgo.com/");
         const uddg = u.searchParams.get("uddg");
-        if (uddg) {
-          url = uddg;
-        }
+        if (uddg) url = uddg;
       } catch {
-        // URL 非法时保留原始 href，后续按 http 前缀过滤
+        // 保留原始 href，后续按 http 前缀过滤
       }
 
       const snip =

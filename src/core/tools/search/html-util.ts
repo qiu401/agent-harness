@@ -1,11 +1,9 @@
 /**
  * HTML 解析小工具
- *
  * 免费搜索后端（Bing / DuckDuckGo）返回的是 HTML 页面，
  * 这里提供去标签、解码常见实体、压缩空白的基础能力。
  */
 
-/** 常见命名实体映射（含空白、标点、引号等） */
 const NAMED_ENTITIES: Record<string, string> = {
   nbsp: " ",
   ensp: " ",
@@ -47,9 +45,7 @@ export function decodeEntities(input: string): string {
 
   s = s.replace(/&([a-zA-Z]+);/g, (m, name: string) => {
     const key = name.toLowerCase();
-    return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, key)
-      ? NAMED_ENTITIES[key]
-      : m;
+    return Object.prototype.hasOwnProperty.call(NAMED_ENTITIES, key) ? NAMED_ENTITIES[key] : m;
   });
 
   s = s.replace(/&#(\d+);/g, (_m, code) => {

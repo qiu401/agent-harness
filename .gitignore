@@ -1,4 +1,5 @@
-node_modules/
-dist/
-*.zip
+/node_modules
+/dist
+/traces
 .env
+*.log

@@ -3,25 +3,36 @@
  *
  * - 后端清单：tavily / bing / duckduckgo，新增后端只需实现 SearchBackend 并加入 ALL_BACKENDS；
  * - 启用列表：环境变量 SEARCH_BACKENDS（逗号分隔），默认 tavily,bing；
- * - 融合策略：SEARCH_STRATEGY=merge（默认，并发聚合 + URL 去重）或 fallback（按优先级主备故障转移）；
- * - 单个后端失败不影响其他后端，所有后端状态通过 outcomes 返回，便于日志与审查。
+ * - 融合策略：SEARCH_STRATEGY=merge（默认，并发聚合 + URL 去重）或 fallback（主备故障转移）；
+ * - 单个后端失败不影响其他后端，所有后端状态通过 outcomes 返回。
  */
 import {
   SearchBackend,
   SearchResultItem,
   BackendOutcome,
   MultiSearchResult,
+  SearchOptions,
 } from "./types";
 import { tavilyBackend } from "./tavily";
 import { bingBackend } from "./bing";
 import { duckduckgoBackend } from "./duckduckgo";
+import { serperBackend } from "./serper";
+import { bochaBackend } from "./bocha";
+import { zhipuBackend } from "./zhipu";
 
 export * from "./types";
 
 /** 全部已登记后端（顺序即默认优先级） */
-const ALL_BACKENDS: SearchBackend[] = [tavilyBackend, bingBackend, duckduckgoBackend];
+const ALL_BACKENDS: SearchBackend[] = [
+  bochaBackend,
+  zhipuBackend,
+  tavilyBackend,
+  serperBackend,
+  bingBackend,
+  duckduckgoBackend,
+];
 
-/** 列出全部后端（含未就绪），供 CLI 状态命令使用 */
+/** 列出全部后端（含未就绪），供状态展示使用 */
 export function listBackends(): SearchBackend[] {
   return ALL_BACKENDS;
 }
@@ -46,21 +57,127 @@ export function getEnabledBackends(): SearchBackend[] {
   return picked;
 }
 
-/** URL 规范化用于跨源去重：去掉 hash 与末尾斜杠 */
-function normalizeUrl(u: string): string {
+/** 常见追踪参数，跨源去重时移除，避免同一页面因参数不同被重复返回 */
+const TRACKING_PARAMS = new Set([
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "spm",
+  "from",
+  "share_source",
+  "share_token",
+  "fbclid",
+  "gclid",
+]);
+
+/** URL 规范化用于跨源去重：校验协议、去掉 hash、追踪参数与末尾斜杠 */
+function normalizeUrl(u: string): string | null {
   try {
     const x = new URL(u);
+    if (x.protocol !== "http:" && x.protocol !== "https:") return null;
+
     x.hash = "";
-    return x.toString().replace(/\/$/, "");
+    for (const key of Array.from(x.searchParams.keys())) {
+      if (TRACKING_PARAMS.has(key.toLowerCase())) x.searchParams.delete(key);
+    }
+
+    let result = x.toString();
+    if (result.endsWith("/")) result = result.slice(0, -1);
+    return result;
   } catch {
-    return u;
+    return null;
   }
 }
 
-/** 执行单个后端并把异常收敛成 outcome（不让一个后端拖垮整体） */
-async function runOne(b: SearchBackend, query: string, limit: number): Promise<BackendOutcome> {
+/**
+ * 把检索词切成可比较的片段：英文按空格，中文额外补 2-gram。
+ * 用于计算"这条结果和问题到底有多相关"。
+ */
+function tokenize(query: string): string[] {
+  const cleaned = query.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  if (!cleaned) return [];
+
+  const words = cleaned.split(/\s+/).filter((w) => w.length > 1);
+  const grams: string[] = [];
+  for (const w of words) {
+    if (/[\u4e00-\u9fa5]/.test(w)) {
+      for (let i = 0; i + 1 < w.length; i++) {
+        grams.push(w.slice(i, i + 2));
+      }
+    }
+  }
+  return Array.from(new Set(words.concat(grams)));
+}
+
+/** 计算单条结果与检索词的相关度（0-1） */
+function relevanceScore(query: string, item: SearchResultItem): number {
+  const tokens = tokenize(query);
+  if (tokens.length === 0) return 1;
+
+  const body = (item.title + " " + item.content + " " + item.url).toLowerCase();
+  const title = (item.title || "").toLowerCase();
+
+  let bodyHits = 0;
+  let titleHits = 0;
+  for (const t of tokens) {
+    if (body.indexOf(t) !== -1) bodyHits++;
+    if (title.indexOf(t) !== -1) titleHits++;
+  }
+
+  const bodyRatio = bodyHits / tokens.length;
+  const titleRatio = titleHits / tokens.length;
+
+  let score = bodyRatio * 0.6 + titleRatio * 0.4;
+
+  // 根路径站点首页通常只是导航入口，不是内容页
   try {
-    const items = await b.search(query, limit);
+    const u = new URL(item.url);
+    if (u.pathname === "/" || u.pathname === "") score -= 0.15;
+    // 摘要为空的结果信息量太低
+    if (!item.content || item.content.length < 10) score -= 0.1;
+  } catch {
+    score -= 0.1;
+    }
+
+  return Math.max(0, Math.min(1, score));
+}
+
+/** 读取相关性阈值，默认 0.2，可用环境变量 SEARCH_MIN_SCORE 调整（0 表示不过滤） */
+function minScore(): number {
+  const raw = Number(process.env.SEARCH_MIN_SCORE);
+  if (!isFinite(raw)) return 0.2;
+  return Math.max(0, Math.min(1, raw));
+}
+
+/** 对融合结果做相关性打分、过滤与排序；全部低于阈值时回退保留得分最高的几条 */
+function rankByRelevance(query: string, items: SearchResultItem[], limit: number): SearchResultItem[] {
+  if (items.length === 0) return items;
+
+  const scored = items.map((it) => ({ ...it, score: relevanceScore(query, it) }));
+  const threshold = minScore();
+
+  const passed = scored.filter((it) => (it.score || 0) >= threshold);
+  if (passed.length === 0) {
+    // 一条都没过阈值：保留得分最高的 3 条，避免直接空手而归
+    return scored
+      .sort((a, b) => (b.score || 0) - (a.score || 0))
+      .slice(0, Math.min(3, limit));
+  }
+
+  return passed.sort((a, b) => (b.score || 0) - (a.score || 0)).slice(0, limit);
+}
+
+/** 执行单个后端并把异常收敛成 outcome（不让一个后端拖垮整体） */
+async function runOne(
+  b: SearchBackend,
+  query: string,
+  limit: number,
+  options?: SearchOptions
+): Promise<BackendOutcome> {
+  try {
+    const items = await b.search(query, limit, options);
     return { name: b.name, label: b.label, ok: true, count: items.length, items };
   } catch (err) {
     return {
@@ -78,8 +195,13 @@ async function runOne(b: SearchBackend, query: string, limit: number): Promise<B
  * 多后端融合检索入口
  * @param query 检索词
  * @param limit 每个后端取多少条、融合后最多返回多少条
+ * @param options 时效等可选参数
  */
-export async function multiSearch(query: string, limit: number): Promise<MultiSearchResult> {
+export async function multiSearch(
+  query: string,
+  limit: number,
+  options?: SearchOptions
+): Promise<MultiSearchResult> {
   const strategy =
     (process.env.SEARCH_STRATEGY || "merge").toLowerCase() === "fallback" ? "fallback" : "merge";
   const backends = getEnabledBackends();
@@ -92,9 +214,8 @@ export async function multiSearch(query: string, limit: number): Promise<MultiSe
   }
 
   if (strategy === "fallback") {
-    // 主备模式：按优先级串行尝试，第一个返回非空结果即停止
     for (const b of backends) {
-      const o = await runOne(b, query, limit);
+      const o = await runOne(b, query, limit, options);
       outcomes.push(o);
       if (o.ok && o.items.length > 0) {
         items = o.items.slice(0, limit);
@@ -102,18 +223,15 @@ export async function multiSearch(query: string, limit: number): Promise<MultiSe
       }
     }
   } else {
-    // 融合模式：并发请求所有启用后端，合并后按 URL 去重
-    const outs = await Promise.all(backends.map((b) => runOne(b, query, limit)));
+    const outs = await Promise.all(backends.map((b) => runOne(b, query, limit, options)));
     outcomes.push(...outs);
 
-    // 融合模式：先让每个成功后端贡献首条（保证多源结果都可见），
-    // 再按后端优先级（outcomes 顺序）依次补齐到 limit，全程按 URL 去重。
     const seen = new Set<string>();
     const pushIfNew = (it: SearchResultItem): boolean => {
       const key = normalizeUrl(it.url);
-      if (!it.url || seen.has(key)) return false;
+      if (!key || seen.has(key)) return false;
       seen.add(key);
-      items.push(it);
+      items.push({ ...it, url: key });
       return true;
     };
 
@@ -122,7 +240,7 @@ export async function multiSearch(query: string, limit: number): Promise<MultiSe
       if (items.length >= limit) break;
       if (o.ok && o.items[0]) pushIfNew(o.items[0]);
     }
-    // 第二轮：按优先级补齐剩余名额（各后端从第 2 条开始，避免重复首条）
+    // 第二轮：按优先级补齐剩余名额
     for (const o of outcomes) {
       if (items.length >= limit) break;
       if (!o.ok) continue;
@@ -133,5 +251,8 @@ export async function multiSearch(query: string, limit: number): Promise<MultiSe
     }
   }
 
-  return { items, outcomes, strategy };
+  // 相关性过滤：把明显无关的导航页 / 错配结果挡在模型和用户面前
+  const ranked = rankByRelevance(query, items, limit);
+
+  return { items: ranked, outcomes, strategy };
 }

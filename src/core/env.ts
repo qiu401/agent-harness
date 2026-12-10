@@ -1,39 +1,38 @@
-/**
- * env —— 极简 .env 加载器
- *
- * 不引入 dotenv 依赖：程序启动时读取项目根目录的 .env，
- * 把 KEY=VALUE 写进 process.env。已经在 shell 里 export 过的变量不覆盖。
- */
 import fs from "fs";
 import path from "path";
 
-let loaded = false;
+/**
+ * 极简 .env 加载器
+ * 从当前工作目录读取 .env，把 KEY=VALUE 写入 process.env（已存在的变量不覆盖）。
+ * 支持 # 注释、空行、值两侧引号。
+ */
+export function loadEnv(file?: string): void {
+  const target = file || path.join(process.cwd(), ".env");
 
-export function loadEnv(): void {
-  if (loaded) return;
-  loaded = true;
+  if (!fs.existsSync(target)) {
+    console.warn("[env] 未找到 " + target + "，将只使用系统环境变量");
+    return;
+  }
 
-  const envPath = path.join(process.cwd(), ".env");
-  if (!fs.existsSync(envPath)) return;
+  const content = fs.readFileSync(target, "utf8");
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.charAt(0) === "#") continue;
 
-  const text = fs.readFileSync(envPath, "utf8");
-  for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (!line || line.startsWith("#")) continue;
-
-    const eq = line.indexOf("=");
+    const eq = trimmed.indexOf("=");
     if (eq === -1) continue;
 
-    const key = line.slice(0, eq).trim();
-    let val = line.slice(eq + 1).trim();
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
-      val = val.slice(1, -1);
+    const key = trimmed.slice(0, eq).trim();
+    let value = trimmed.slice(eq + 1).trim();
+    if (!key) continue;
+
+    const first = value.charAt(0);
+    if (value.length >= 2 && (first === '"' || first === "'") && value.charAt(value.length - 1) === first) {
+      value = value.slice(1, -1);
     }
-    if (key && process.env[key] === undefined) {
-      process.env[key] = val;
+
+    if (!(key in process.env)) {
+      process.env[key] = value;
     }
   }
 }

@@ -6,7 +6,6 @@
  * web_search 工具只依赖这里的统一接口，不感知具体后端。
  */
 
-/** 一条标准化的搜索结果 */
 export interface SearchResultItem {
   /** 结果标题 */
   title: string;
@@ -16,9 +15,17 @@ export interface SearchResultItem {
   content: string;
   /** 来源后端名，例如 tavily / bing / duckduckgo */
   source: string;
+  /** 发布时间（后端有返回时填写） */
+  publishedAt?: string;
+  /** 与检索词的相关度，0-1（融合层计算） */
+  score?: number;
 }
 
-/** 搜索后端接口：新增搜索源时实现它并登记到 search/index.ts 即可 */
+export interface SearchOptions {
+  /** 只检索最近 N 天的内容；不支持该参数的后端可忽略 */
+  days?: number;
+}
+
 export interface SearchBackend {
   /** 后端唯一标识，用于环境变量 SEARCH_BACKENDS 与日志 */
   name: string;
@@ -27,10 +34,9 @@ export interface SearchBackend {
   /** 当前环境是否可用（例如是否配置了 API Key） */
   available(): boolean;
   /** 执行一次检索，返回原始结果（跨源去重由融合层负责） */
-  search(query: string, limit: number): Promise<SearchResultItem[]>;
+  search(query: string, limit: number, options?: SearchOptions): Promise<SearchResultItem[]>;
 }
 
-/** 单个后端的执行情况，用于日志与可观测 */
 export interface BackendOutcome {
   name: string;
   label: string;
@@ -41,7 +47,6 @@ export interface BackendOutcome {
   items: SearchResultItem[];
 }
 
-/** 融合后的整体结果 */
 export interface MultiSearchResult {
   /** 融合后的结果（已按 URL 去重、截断到 limit） */
   items: SearchResultItem[];

@@ -1,258 +1,181 @@
-# agent-harness —— dsh 最小形态 Agent（命令行聊天）
+# agent-harness
 
-对照 dsh（deepseek-harness）最小 core 的分层架构，用 TypeScript 独立实现的可运行命令行 Agent：
-**agent（门面）+ agent-loop（ReAct 循环）+ llm（决策）+ session（上下文）+ plugin-loader（插件管理）+ plugins（预置工具）+ app（命令行聊天外壳）+ CLI**。
+最小 core 的联网智能体骨架：**web_search + web_fetch 两个工具** + **ReAct 循环** + **终端交互界面**。
+TypeScript 实现，编译成 CommonJS，Node.js 直接运行。
 
-支持 `web-search`（**Tavily + Bing + DuckDuckGo 多后端融合检索**，自动聚合去重与故障转移）
-与 `web-fetch`（网页正文抓取）两个工具，
-在 `chat` 交互模式下由大模型自主决定“思考 → 调用工具 → 观察 → 再思考 → 作答”，
-并在终端实时打印工具调用、耗时、会话 trace 与底部状态栏。
+## 一、目录结构
 
----
-
-## 一、中期检查要求对照
-
-| 要求 | 实现位置 | 状态 |
-|---|---|---|
-| `web-search` 工具 | `src/core/tools/web-search.ts` + `src/core/tools/search/`（Tavily/Bing/DuckDuckGo 多后端融合） | ✅ |
-| `web-fetch` 工具 | `src/core/tools/web-fetch.ts`（HTML 转纯文本） | ✅ |
-| dsh 最小形态 agent | `src/core/agent` + `src/core/agent-loop` + `src/core/llm` + `src/core/session` | ✅ |
-| 命令行聊天 | `node dist/cli.js chat`（多轮 REPL） | ✅ |
-| 上传 GitHub | 本仓库 `main` 分支 | ✅ |
-
----
+```
+agent-harness
+├── package.json
+├── tsconfig.json
+├── .env.example          # 环境变量模板，复制为 .env 后填写
+├── README.md
+└── src
+    ├── cli.ts                        # 命令行入口：chat / web-search / web-fetch / tools / help
+    ├── app
+    │   ├── runtime.ts                # 装配：加载 .env、注册插件、创建会话
+    │   └── chat.ts                   # 终端界面：颜色、卡框、富文本渲染、交互循环
+    ├── core
+    │   ├── env.ts                    # 极简 .env 解析
+    │   ├── plugin-loader.ts          # 插件加载器（插件 = 一组工具）
+    │   ├── session/index.ts          # 会话与轨迹落盘 traces/*.jsonl
+    │   ├── llm/index.ts              # OpenAI 兼容客户端 + 系统提示词
+    │   ├── agent/index.ts            # 决策 JSON 容错解析
+    │   ├── agent-loop/index.ts       # ReAct 循环（最多 10 步，含格式纠正重试）
+    │   └── tools
+    │       ├── types.ts              # Tool / ToolResult 接口
+    │       ├── index.ts              # 工具注册表
+    │       ├── web-search.ts         # web_search 工具（时效增强 + 多后端融合）
+    │       ├── web-fetch.ts          # web_fetch 工具（正文 + 链接 + 图片提取）
+    │       └── search
+    │           ├── types.ts          # SearchBackend / SearchResultItem 等类型
+    │           ├── index.ts          # 融合层：并发聚合、URL 去重、故障转移
+    │           ├── tavily.ts         # Tavily 后端（需要 API Key）
+    │           ├── bing.ts           # Bing 网页后端（免费）
+    │           ├── duckduckgo.ts     # DuckDuckGo 后端（免费）
+    │           └── html-util.ts      # HTML 去标签与实体解码
+    └── plugins
+        ├── index.ts                  # 预设插件清单
+        ├── web-search.ts             # web-search 插件包装
+        └── web-fetch.ts              # web-fetch 插件包装
+```
 
 ## 二、快速开始
 
-### 1. 环境要求
-
-- Node.js 12 及以上（开发与验证使用 Ubuntu 22.04 自带的 Node v12.22.9，本地 Node 22 亦可编译）；
-- npm；
-- 可选：Tavily API Key（联网搜索）、DeepSeek 或其他 OpenAI 兼容接口 Key（真实大模型）。
-  不配置 `LLM_API_KEY` 时自动退回内置规则式 LLM，仍可演示完整 ReAct 流程。
-
-### 2. 安装依赖
-
 ```bash
-cd agent-harness
+# 1. 安装依赖
 npm install
-```
 
-### 3. 配置环境变量
-
-```bash
+# 2. 配置环境变量
 cp .env.example .env
-```
+# 编辑 .env，至少填写 LLM_API_KEY
 
-编辑 `.env`，填入密钥（`.env` 已被 `.gitignore` 忽略，不会提交到 GitHub）：
-
-```bash
-TAVILY_API_KEY=tvly-xxxx          # 可选：高质量搜索后端；不填也可用免费 Bing 后端
-SEARCH_BACKENDS=tavily,bing       # 可选：启用后端，默认 tavily,bing
-SEARCH_STRATEGY=merge             # 可选：merge 聚合去重（默认）/ fallback 主备切换
-LLM_API_KEY=sk-xxxx
-LLM_BASE_URL=https://api.deepseek.com/v1
-LLM_MODEL=deepseek-v4-flash
-```
-
-### 4. 编译 TypeScript
-
-```bash
-# 常规机器
-./node_modules/.bin/tsc --outDir dist
-
-# 内存较小的云服务器（如 2G/4G）建议限制编译堆大小
-node --max-old-space-size=512 ./node_modules/.bin/tsc --outDir dist
-```
-
-编译成功后生成 `dist/` 目录（`cli.js`、`app/`、`core/`、`plugins/`）。
-
-### 5. 启动命令行聊天
-
-```bash
+# 3. 编译并启动
+npm run build
 node dist/cli.js chat
 ```
 
-出现 `>` 提示符后输入问题回车即可；输入 `exit` 或按 `Ctrl+C` 退出。
+## 三、环境变量（.env）
 
----
+| 变量 | 说明 | 默认 |
+| --- | --- | --- |
+| `LLM_API_KEY` | 大模型 API Key，必填 | 无 |
+| `LLM_BASE_URL` | OpenAI 兼容接口地址 | `https://api.deepseek.com` |
+| `LLM_MODEL` | 模型名 | `deepseek-chat` |
+| `SEARCH_BACKENDS` | 启用的搜索后端，逗号分隔 | `tavily,bing` |
+| `SEARCH_MIN_SCORE` | 相关性阈值 0-1，越高越严格，0 关闭过滤 | `0.2` |
+| `BOCHA_API_KEY` | 博查 Key（国内直连） | 无 |
+| `ZHIPUAI_API_KEY` | 智谱联网搜索 Key | 无 |
+| `SERPER_API_KEY` | Serper（Google 结果）Key | 无 |
+| `SEARCH_STRATEGY` | `merge`（并发聚合）/ `fallback`（主备切换） | `merge` |
+| `TAVILY_API_KEY` | 仅当启用 tavily 后端时需要 | 无 |
 
-## 三、现场演示脚本（建议按此顺序）
+> 没有 Tavily Key 时，把 `SEARCH_BACKENDS` 设为 `bing` 即可，完全免费。
+> 换模型供应商只改上面三项，代码不用动。
 
-1. `node dist/cli.js tools`：列出插件装配后注册的工具；
-2. `node dist/cli.js search-backends`：查看 Tavily/Bing/DuckDuckGo 各后端可用状态；
-3. `node dist/cli.js web-search "湛江今天天气" 5`：直接调用融合搜索，观察头部“后端状态”与每条结果的 `[来源]` 标记；
-4. `node dist/cli.js chat`：进入交互模式；
-5. 输入一个需要联网的问题，例如 `湛江今天天气如何`，观察：
-   - 灰点思考行；
-   - 黄点工具调用行 `● web-search {"query":"...","limit":5}`；
-   - 绿点完成行 `● web-search · 1469 ms`；
-   - 模型基于搜索结果给出的分段回答；
-6. 继续追问（如 `那明天呢`），展示 Session 多轮上下文保留；
-7. 退出后查看会话 trace 文件：
-   ```bash
-   ls ~/.dsh/sessions/
-   cat ~/.dsh/sessions/<会话ID>/session.jsonl
-   ```
-
----
-
-## 四、命令一览
+## 四、命令
 
 ```bash
-node dist/cli.js tools                         # 列出所有已注册工具
-node dist/cli.js search-backends               # 列出多搜索后端及可用状态
-node dist/cli.js web-search "关键词" [条数]     # 多后端融合搜索（默认 3 条，上限 10）
-node dist/cli.js web-fetch <URL>               # 直接调用 web_fetch 抓取网页正文
-node dist/cli.js run "关键词"                   # 串联演示：先搜索，再抓取第一条结果
-node dist/cli.js agent "任务描述"               # 完整 Agent：自主决定调用哪个工具直到作答
-node dist/cli.js chat                          # 命令行聊天（多轮交互，exit 退出）
+node dist/cli.js chat                        # 交互式对话
+node dist/cli.js web-search "关键词" 3        # 直接测搜索
+node dist/cli.js web-fetch "https://..."     # 直接测抓取
+node dist/cli.js tools                       # 列出工具
+node dist/cli.js help                        # 用法
 ```
 
-`chat` 内置命令：`/tools` 列工具、`/history` 查看本会话消息、`/help` 帮助、`exit` 退出。
+交互界面内支持：`/help`、`/tools`、`/history`、`/env`、`/clear`、`exit`。
 
----
+## 五、两个工具做了什么
 
-## 五、目录结构
+**web_search**
+- 自动识别"最新 / 热门 / 榜单 / 排行 / 新闻"等时效性问题，补充当前年份与"最新"；
+- 时效性问题默认只取近 30 天（`days` 参数可改）；
+- 多后端并发聚合，按规范化 URL 去重（去掉 utm_* 等追踪参数）；
+- 单个后端失败不影响整体，逐个后端状态写进结果头部；
+- 每条结果带 `[来源后端] 标题`、来源域名、发布时间、真实链接、摘要。
 
-```
-agent-harness/
-├── package.json
-├── tsconfig.json
-├── .env.example                # 环境变量示例（真实 .env 不进 git）
-└── src/
-    ├── cli.ts                  # 命令行入口：解析命令、加载 .env、打印结果
-    ├── app/
-    │   ├── runtime.ts         # 应用装配层：把 core 装成可运行的程序
-    │   └── chat.ts            # TUI 交互：REPL 循环、圆点日志、状态栏、trace
-    ├── plugins/                # preset 插件目录：每个插件声明自己的工具
-    │   ├── web-search.ts      # web-search 插件（Tavily 检索）
-    │   ├── web-fetch.ts       # web-fetch 插件（网页正文抓取）
-    │   └── index.ts           # 预置插件清单 presets
-    └── core/
-        ├── agent/index.ts     # Agent 门面：组装 LLM + Session + AgentLoop
-        ├── agent-loop/index.ts# 最小 ReAct 循环：思考 → 调工具 → 观察 → 再思考
-        ├── llm/index.ts       # LLM 层：规则式 / OpenAI 兼容两种实现
-        ├── session/index.ts   # 会话上下文：消息历史 + trace jsonl 落盘
-        ├── plugin-loader.ts   # 插件管理器：加载 preset、汇总注册、按名分发
-        ├── env.ts             # 极简 .env 加载器（不依赖 dotenv）
-        └── tools/
-            ├── types.ts        # Tool / ToolResult 接口定义
-            ├── web-search.ts   # web_search 工具（融合层入口，契约不变）
-            ├── web-fetch.ts   # web_fetch 工具（抓取网页转纯文本）
-            ├── index.ts       # 对外注册表（由 PluginLoader 装配）
-            └── search/        # 多搜索后端融合
-                ├── types.ts       # SearchBackend / 融合结果接口
-                ├── tavily.ts      # Tavily 后端（需 API Key）
-                ├── bing.ts        # Bing 免费 HTML 后端
-                ├── duckduckgo.ts  # DuckDuckGo 免费 HTML 后端
-                ├── html-util.ts   # HTML 去标签 / 实体解码
-                └── index.ts       # 融合编排：merge 聚合去重 / fallback 主备切换
-```
+**web_fetch**
+- 抓取网页并转成纯文本（去脚本/样式/标签）；
+- 额外提取页面链接（最多 20 条）与图片地址（最多 10 条）；
+- 先剥离 `<script>` / `<style>` / 注释再提取，避免把 JS 模板串误判成链接。
 
----
+## 六、搜索后端怎么换（相关性不满意时看这里）
 
-## 六、架构与工作流程
+内置相关性过滤解决的是"明显无关"的结果，但如果免费抓取的后端本身质量就不够（返回大量导航页、旧文章），最有效的办法是换 API 后端。
 
-### 1. ReAct 循环（agent-loop）
+| 后端 | 注册地址 | 注册方式 | 特点 |
+| --- | --- | --- | --- |
+| `bocha` | https://docs.bocha.cn | 国内手机号 | **国内直连、专为 AI 设计，中文质量最好，自带正文摘要** |
+| `zhipu` | https://docs.bigmodel.cn | 国内手机号 | 智谱官方联网搜索，和 GLM 共用 Key |
+| `tavily` | https://tavily.com | 邮箱 | 自带摘要，支持 news 时效 |
+| `serper` | https://serper.dev | Google 账号 | Google 结果（需要能注册 Google） |
+| `bing` / `duckduckgo` | 免注册 | — | 免费兜底，相关性一般 |
 
-每一轮执行：
+换用方式只改 `.env`，代码不用动：
 
-1. 把 Session 中的历史消息整理后交给 LLM；
-2. LLM 返回一段决策 JSON：`{"thought":"...","action":"tool","tool":"web_search","args":{...}}`
-   或 `{"thought":"...","action":"final","answer":"..."}`；
-3. 若调用工具，`PluginLoader` 按工具名取出工具并执行，结果写回 Session；
-4. 若给出最终答案，结束循环并返回；
-5. 默认最多 6 步，防止模型反复调用工具不收敛。
-
-### 2. 插件化装配（preset + PluginLoader）
-
-对照 dsh 的 preset 机制：每个插件是一个独立模块，只声明「我叫什么、我提供哪些工具」；
-`PluginLoader` 启动时加载 `plugins/index.ts` 中的 `presets` 清单，把所有工具汇总成注册表，
-agent-loop 按工具名分发调用。
-
-新增工具时，只需在 `plugins/` 下新建插件文件并登记到 `presets` 数组，
-**agent / agent-loop 等核心代码不用改动**。
-
-### 3. 会话记忆与 trace
-
-- `Session` 保存每一轮的 `user / assistant / tool` 消息，下一轮整体交给模型，实现多轮上下文；
-- 每条消息同时追加写入 `~/.dsh/sessions/<session-id>/session.jsonl`，便于事后复盘与审查。
-
-### 4. 两种 LLM 模式
-
-- **规则式（默认）**：无需 API Key，用“没有资料 → 先搜索；有搜索结果 → 抓第一条正文；有正文 → 总结”的规则模拟决策，用于演示 ReAct 流程；
-- **OpenAI 兼容（可选）**：配置 `LLM_API_KEY` 后自动切换到真实模型（DeepSeek 等）。
-  工具观察消息在发往模型时降级为 `user` 角色并加 `[工具观察]` 前缀，兼容文本协议（无原生 function calling）。
-
-### 5. 多搜索后端融合（web-search）
-
-`web_search` 不绑定单一搜索源，而是经 `src/core/tools/search/` 融合层调度多个后端：
-
-- **后端适配**：`tavily.ts`（Tavily `/search`，需 Key）、`bing.ts`（cn.bing.com 结果页解析，免费）、`duckduckgo.ts`（html.duckduckgo.com，免费）均实现统一的 `SearchBackend` 接口（`name / label / available / search`）；
-- **启用配置**：`.env` 中 `SEARCH_BACKENDS` 逗号分隔选择后端，默认 `tavily,bing`；`SEARCH_STRATEGY=merge`（默认）并发请求、合并结果并按规范化 URL 去重；`fallback` 按优先级串行、首个非空即返回（主备故障转移）；
-- **容错与可观测**：单个后端超时或解析失败会被收敛为 outcome，不影响其他后端；工具返回头部打印 `检索策略` 与各后端 `成功条数 / 失败原因`，每条结果带 `[来源]` 标记，便于审查融合过程；
-- **扩展方式**：新增搜索源只需实现 `SearchBackend` 并加入 `search/index.ts` 的 `ALL_BACKENDS`，`web_search` 工具与上层 agent 无需改动。
-
----
-
-## 七、TUI 界面说明
-
-`chat` 模式按参考图风格渲染：
+国内环境推荐（不用外网）：
 
 ```
-DDDD  SSSS  H  H
-D  D  S  S  H  H
-D  D  SSS   HHHHH
-D  D  S  S  H  H
-DDDD  SSSS  H  H
-agent-harness
-/help 帮助 · Esc 取消 · Ctrl+C 取消或退出
-trace: /root/.dsh/sessions/sess-xxxx/session.jsonl
-> 湛江今天天气如何
-● 用户询问湛江今天的天气，需要调用搜索工具查询最新信息。
-● web-search {"query":"湛江今天天气 实时天气预报","limit":5}
-● web-search · 1469 ms
-● 已获取湛江天气信息……
-（模型给出的分段回答）
-本轮完成
-────────────────────────────────────────
-deepseek/deepseek-v4-flash · 就绪 · 待处理 0
+SEARCH_BACKENDS=bocha,bing
+BOCHA_API_KEY=你的Key
 ```
 
-- 灰点：模型思考 / 工具观察；黄点：工具调用参数；绿点：工具成功并显示耗时；红点：工具失败；
-- 底部状态栏显示当前模型、就绪状态与待处理步数；
-- 非 TTY 环境（如管道）自动退化为纯文本输出。
+有 Google 账号也可以用：
 
----
+```
+SEARCH_BACKENDS=serper,bing
+SERPER_API_KEY=你的Key
+```
 
-## 八、设计要点
+拿不到 Key 时也可以先调阈值：
 
-1. **统一工具接口**：每个工具实现 `name / description / parameters / run`，元数据供模型做工具选择；
-2. **插件化注册**：`PluginLoader` 汇总工具并提供 `getTool(name)`、`describeTools()`，核心循环不感知具体实现；
-3. **多后端融合检索**：`web_search` 经 `search/` 融合层并发调用 Tavily/Bing/DuckDuckGo，merge 策略按 URL 去重聚合、fallback 策略主备故障转移；单后端失败自动跳过，密钥仅从环境变量读取；
-4. **网页抓取后处理**：去除 script/style/注释标签，HTML 转纯文本，超长内容截断到 4000 字符；
-5. **决策容错**：模型输出前后带解释文字或 ```json 代码块也能解析；解析失败时直接把输出作为答案，避免循环卡死；
-6. **低内存友好**：编译支持限制 Node 堆大小，可在 2G/4G 云服务器上构建。
+```
+SEARCH_MIN_SCORE=0.35    # 更严格，只留高相关结果
+SEARCH_MIN_SCORE=0        # 关闭过滤，全部返回
+```
 
----
+## 七、终端直接弹图片
 
-## 九、常见问题
+终端本身能渲染图片的协议（Sixel / iTerm2）兼容性很差，所以这里用最稳的方式：**下载到本地 → 调用系统看图器弹窗**。
 
-- **编译报内存不足**：使用 `node --max-old-space-size=512 ./node_modules/.bin/tsc --outDir dist`；
-- **模型返回 400 / 模型不存在**：确认 `LLM_MODEL` 为 `deepseek-v4-flash` 或 `deepseek-v4-pro`，`LLM_BASE_URL` 以 `/v1` 结尾；
-- **web-search 失败**：先运行 `node dist/cli.js search-backends` 查看后端状态；Tavily 检查 `TAVILY_API_KEY` 与 `api.tavily.com` 连通性；免费 Bing 后端无需 Key，可在 `.env` 设置 `SEARCH_BACKENDS=bing` 单独使用；
-- **`.env` 不生效**：确认在项目根目录运行、修改后重启 `chat`；`.env` 不会进入 Git；
-- **提示符混淆**：`chat` 内的输入提示符是 `>`，不是 shell 的 `root@...#`，命令要在对应提示符下输入。
+交互模式下两条命令：
 
----
+```
+/pic 红果短剧 海报          # 搜索图片，下载前 2 张并自动弹出
+/pic 猫咪 3                 # 指定弹出数量（1-5）
+/img https://xxx/a.jpg      # 直接下载这个地址并弹出
+```
 
-## 十、参考与原创声明
+图片保存在项目下的 `images/` 目录。命令行也可以直接用：
 
-本项目为课程中期检查作业，**参考 dsh（deepseek-harness）最小 core 的分层架构与 ReAct 循环思想**
-（agent / agent-loop / llm / session / tools / plugins 的职责划分），具体代码为作者独立编写的最小教学实现，
-**未复制官方源码，也未使用同学代码**。其中多搜索后端融合层（Tavily/Bing/DuckDuckGo 适配、
-并发聚合去重与主备故障转移）、Tavily 检索接入、preset 插件加载器、TUI 渲染、
-极简 `.env` 加载器、会话 trace 落盘等均为自行实现。
+```
+node dist/cli.js image-search "红果短剧 海报" 5
+node dist/cli.js img "https://xxx/a.jpg"
+```
 
-Tavily 与 DeepSeek 为第三方云服务，API 密钥仅保存在本地 `.env`（已被 `.gitignore` 忽略），不进入版本库。
+## 八、常见问题
+
+1. **`TS2305: Module './web-fetch' has no exported member 'webFetchPlugin'`**
+   工具实现和插件包装放反了。`webFetchTool` 在 `src/core/tools/web-fetch.ts`，`webFetchPlugin` 在 `src/plugins/web-fetch.ts`。
+
+2. **`TS1005: '}' expected`**
+   文件被截断（nano 粘贴长文件常见）。用 `wc -l src/app/chat.ts` 核对行数，建议用 VSCode 远程拖拽或 scp 覆盖。
+
+3. **回答里出现裸 JSON / 提示"已达到最大步数"**
+   已内置三层兜底：
+   ① 括号平衡扫描，只取第一个完整 JSON 对象（多 JSON、代码块、尾逗号都能解析）；
+   ② 模型直接输出自然语言时，识别为最终答案并直接采纳，不再判失败；
+   ③ 连续格式错误或步数用尽时，自动进入"收尾"——只允许模型总结、禁止再调工具，避免撞上上限就报错。
+
+4. **`routing_cooldown` / 401 / 429**
+   是模型网关侧限流或余额问题，不是本项目的 bug：换 `LLM_BASE_URL` / Key 重试，或稍后再试。
+
+5. **web_fetch 报"这是搜索引擎结果页"**
+   这是有意拦截：抓 bing/google/baidu 的 `/search?q=` 只会浪费步数，应该用 `web_search`，或抓具体文章链接。
+
+6. **搜索结果点进去还是无关**
+   已被两层处理：① 融合层按检索词给每条结果打分，低于 `SEARCH_MIN_SCORE` 的丢弃；② `web_fetch` 丢弃站点导航（首页/分类/榜单/社区/下载）并按内容主键去重，同一部剧只留详情页。仍不满意就把 `SEARCH_BACKENDS` 换成 `serper`。
+
+7. **搜索返回"所有搜索后端均未返回结果"**
+   免费后端可能被限流。把 `SEARCH_BACKENDS` 改成 `bing,duckduckgo`，或配置 `TAVILY_API_KEY`。
