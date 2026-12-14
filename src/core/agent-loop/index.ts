@@ -14,6 +14,8 @@ export interface LoopStep {
   detail: string;
   /** 工具返回的完整观察（可能很长） */
   observation: string;
+  /** 工具入参（轨迹留档用） */
+  args?: Record<string, any>;
   ok: boolean;
   durationMs?: number;
 }
@@ -98,7 +100,8 @@ function describeToolsForPrompt(): string {
 async function finalizeAnswer(
   session: Session,
   steps: LoopStep[],
-  onStep?: (step: LoopStep) => void
+  onStep?: (step: LoopStep) => void,
+  profile?: string
 ): Promise<LoopResult> {
   const startedAt = Date.now();
 
@@ -110,7 +113,9 @@ async function finalizeAnswer(
   );
 
   try {
-    const raw = await chatCompletion(buildMessages(session, buildSystemPrompt(describeToolsForPrompt())));
+    const raw = await chatCompletion(
+      buildMessages(session, buildSystemPrompt(describeToolsForPrompt(), profile))
+    );
     const parsed = parseDecision(raw);
 
     let answer = "";
@@ -161,6 +166,7 @@ export async function runAgentLoop(
 ): Promise<LoopResult> {
   const maxSteps = options && options.maxSteps ? options.maxSteps : 30;
   const onStep = options ? options.onStep : undefined;
+  const profile = options ? options.profile : undefined;
 
   session.addMessage("user", userInput);
 
@@ -232,7 +238,7 @@ export async function runAgentLoop(
 
       // 连续多次纠正无效 -> 直接进入收尾，不要空转到步数上限
       if (formatRetries > 2) {
-        return finalizeAnswer(session, steps, onStep);
+        return finalizeAnswer(session, steps, onStep, profile);
       }
 
       session.addMessage("assistant", raw.slice(0, 800));
@@ -311,6 +317,7 @@ export async function runAgentLoop(
       thought: decision.thought || "",
       action: "tool:" + toolName,
       detail: detail,
+      args: decision.args || {},
       observation: observationText,
       ok: result.ok,
       durationMs: Date.now() - startedAt,
@@ -318,7 +325,9 @@ export async function runAgentLoop(
     steps.push(step);
     if (onStep) onStep(step);
 
-    session.addMessage("tool", capObservation(toolName + " 的返回结果：\n" + observationText));
+    // bench 模式保留更长的工具观察：财报调整表往往超过默认 6000 字符，截断会丢掉后几行
+    const observationLimit = profile === "bench" ? 12000 : 6000;
+    session.addMessage("tool", capObservation(toolName + " 的返回结果：\n" + observationText, observationLimit));
 
     // 步数快用完时强制收尾，避免把剩余步数全耗在无效重试上
     const remaining = maxSteps - usedSteps;
@@ -333,5 +342,5 @@ export async function runAgentLoop(
   }
 
   // ---- 正常步数用尽：收尾总结 ----
-  return finalizeAnswer(session, steps, onStep);
+  return finalizeAnswer(session, steps, onStep, profile);
 }

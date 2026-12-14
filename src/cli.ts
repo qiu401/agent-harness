@@ -27,14 +27,23 @@ function resolveMaxSteps(): number {
   return 30;
 }
 
+/** 去掉答案里残留的 Markdown 强调符号，避免判分器被星号/反引号干扰 */
+function stripAnswerMarkdown(text: string): string {
+  return String(text || "")
+    .replace(/\*\*/g, "")
+    .replace(/`/g, "")
+    .replace(/^\s*[-*]\s+/gm, "")
+    .trim();
+}
+
 /** 去掉答案里可能残留的决策 JSON，只留纯文本 */
 function plainAnswer(raw: string): string {
   const text = String(raw || "").trim();
-  if (!text.startsWith("{")) return text;
+  if (!text.startsWith("{")) return stripAnswerMarkdown(text);
 
   try {
     const obj = JSON.parse(text);
-    if (obj && typeof obj.answer === "string") return obj.answer.trim();
+    if (obj && typeof obj.answer === "string") return stripAnswerMarkdown(obj.answer.trim());
   } catch {
     /* 解析失败走下面的正则兜底 */
   }
@@ -42,12 +51,12 @@ function plainAnswer(raw: string): string {
   const matched = text.match(/"answer"\s*:\s*"((?:[^"\\]|\\.)*)"/);
   if (matched) {
     try {
-      return JSON.parse('"' + matched[1] + '"').trim();
+      return stripAnswerMarkdown(JSON.parse('"' + matched[1] + '"').trim());
     } catch {
       return matched[1];
     }
   }
-  return text;
+  return stripAnswerMarkdown(text);
 }
 
 /** 轨迹文本里省略带签名的附件链接，只留编号，避免凭证外泄 */
@@ -77,7 +86,8 @@ function writeTrace(tracePath: string, prompt: string, steps: LoopStep[], answer
         time: now(),
         role: "tool",
         name: step.action.slice(5),
-        arguments: { raw: step.detail },
+        arguments:
+          step.args && Object.keys(step.args).length > 0 ? step.args : { raw: step.detail },
         result: scrubLinks(String(step.observation || "").slice(0, 1500)),
       });
     }

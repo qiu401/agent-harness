@@ -75,7 +75,7 @@ function minScoreLabel(): number {
 export const webSearchTool: Tool = {
   name: "web_search",
   description:
-    "多后端融合联网检索（Tavily/Bing/DuckDuckGo，自动聚合去重与故障转移），返回标题、真实链接、来源域名、发布时间和正文摘要；需要实时资料、热门榜单、新闻、价格、赛程或最新信息时使用",
+    "多后端融合联网检索（Bocha / Bing / DuckDuckGo，自动聚合去重与故障转移），返回标题、真实链接、来源域名、发布时间和正文摘要；需要实时资料、热门榜单、新闻、价格、赛程或最新信息时使用",
   parameters: {
     query: "检索关键词，热门问题可包含年份、榜单、官方、最新等词",
     limit: "返回条数，默认 5，最大 10",
