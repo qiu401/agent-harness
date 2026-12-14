@@ -401,17 +401,20 @@ export const webFetchTool: Tool = {
         const expectWords = String(args.keyword || "")
           .split(/\s+/)
           .filter((item) => item.length >= 2);
-        let pdf = await extractPdfText(new Uint8Array(buffer), { expect: expectWords });
+        let bytes = new Uint8Array(buffer);
+        let pdf = await extractPdfText(bytes, { expect: expectWords });
         // 镜像 PDF 偶发返回损坏/非 PDF 字节；等短暂时间重试一次，避免把瞬时网络问题误判成扫描件。
         if (!pdf.text.trim()) {
           await new Promise((resolve) => setTimeout(resolve, 500));
           try {
             const retryRes = await fetch(url, fetchOptions);
             if (retryRes.ok) {
-              const retryPdf = await extractPdfText(new Uint8Array(await retryRes.arrayBuffer()), {
-                expect: expectWords,
-              });
-              if (retryPdf.text.length > pdf.text.length) pdf = retryPdf;
+              const retryBytes = new Uint8Array(await retryRes.arrayBuffer());
+              const retryPdf = await extractPdfText(retryBytes, { expect: expectWords });
+              if (retryPdf.text.length > pdf.text.length) {
+                pdf = retryPdf;
+                bytes = retryBytes;
+              }
             }
           } catch {
             /* 重试仍失败时保留第一次的解析过程说明 */
@@ -419,6 +422,10 @@ export const webFetchTool: Tool = {
         }
         text = pdf.text;
         if (!text.trim()) {
+          const head = Buffer.from(bytes.slice(0, Math.min(16, bytes.length)))
+            .toString("latin1")
+            .replace(/[\r\n]+/g, " ");
+          pdf.notes.push(`下载 ${bytes.length} 字节，Content-Type=${contentType || "未提供"}，文件头=${JSON.stringify(head)}`);
           return {
             ok: false,
             content: "",
