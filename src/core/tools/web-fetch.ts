@@ -1,5 +1,6 @@
 import fetch from "node-fetch";
 import { Tool, ToolResult } from "./types";
+import { extractPdfText } from "../pdf/extract";
 
 /** HTML 转纯文本：去掉脚本、样式、标签，压缩空白 */
 /**
@@ -392,29 +393,22 @@ export const webFetchTool: Tool = {
       let extracted = "";
 
       if (isPdf) {
-        // 财报/公告基本是 PDF，必须走文本层解析，否则 htmlToText 只会得到乱码
-        try {
-          // @ts-ignore pdf-parse v2 没有类型声明，导出的是 PDFParse 类
-          const { PDFParse } = require("pdf-parse");
-          const buf = new Uint8Array(await res.arrayBuffer());
-          const parser = new PDFParse({ data: buf });
-          const parsed = await parser.getText();
-          text = String(parsed.text || "").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n");
-          try {
-            if (parser.destroy) await parser.destroy();
-          } catch {
-            /* 释放资源失败不影响结果 */
-          }
-          if (!text.trim()) {
-            return {
-              ok: false,
-              content: "",
-              error:
-                "这个 PDF 没有可提取的文本层（多为扫描图片型 PDF）。请改用 web_search 的摘要，或换一个 HTML 来源。",
-            };
-          }
-        } catch (err: any) {
-          return { ok: false, content: "", error: "PDF 解析失败：" + String((err && err.message) || err) };
+        // 财报/公告基本是 PDF，必须走文本层解析，否则 htmlToText 只会得到乱码。
+        // 解析细节交给 core/pdf/extract：pdf-parse 优先，丢字/抽不全时回退带 CMap 的 pdfjs-dist。
+        // keyword 同时作为“抽到没抽到目标内容”的判据，各词之间任意命中一个就算抽对。
+        const expectWords = String(args.keyword || "")
+          .split(/\s+/)
+          .filter((item) => item.length >= 2);
+        const pdf = await extractPdfText(new Uint8Array(await res.arrayBuffer()), { expect: expectWords });
+        text = pdf.text;
+        if (!text.trim()) {
+          return {
+            ok: false,
+            content: "",
+            error:
+              "这个 PDF 没有可提取的文本层（多为扫描图片型 PDF）。请改用 web_search 的摘要，或换一个 HTML 来源。" +
+              (pdf.notes.length > 0 ? "（解析过程：" + pdf.notes.join("；") + "）" : ""),
+          };
         }
       } else if (contentType.indexOf("application/json") !== -1) {
         text = body;

@@ -25,6 +25,7 @@ agent-harness
     │   ├── llm/index.ts              # OpenAI 兼容客户端 + 系统提示词
     │   ├── agent/index.ts            # 决策 JSON 容错解析
     │   ├── agent-loop/index.ts       # ReAct 循环（步数上限可配，默认 30，含格式纠正与收尾）
+    │   ├── pdf/extract.ts            # PDF 文本抽取：pdf-parse 优先，丢字/抽不全时回退 pdfjs-dist（补 CMap）
     │   └── tools
     │       ├── types.ts              # Tool / ToolResult 接口
     │       ├── index.ts              # 工具注册表
@@ -121,6 +122,7 @@ echo "海南自由贸易港哪天封关" | node dist/cli.js ask
 
 **web_fetch**
 - 抓取网页并转成纯文本（去脚本/样式/标签）；PDF 走文本层解析，财报与公告能直接读到附注表；
+- PDF 抽取双引擎：先 `pdf-parse`，抽不到正文、平均每页字符过少，或用 `keyword` 指定的标签/金额一个都没命中时，自动回退 `pdfjs-dist` 并显式加载 CMap——CMap 决定中文（CJK）字体能否映射出 Unicode，缺了它整段中文会消失、只剩数字（MiniMax 中期报告：4,510 → 15,288 字符，"上市開支 5,733" 才拿得到）；
 - 长文档支持 `keyword` 参数：围绕关键词截取上下文，而不是从头砍掉——关键数字往往在几万字之后；
 - 额外提取页面链接（最多 20 条）与图片地址（最多 10 条）；
 - 先剥离 `<script>` / `<style>` / 注释再提取，避免把 JS 模板串误判成链接；
@@ -221,3 +223,6 @@ IMAGE_TERMINAL=off
 
 7. **搜索返回"所有搜索后端均未返回结果"**
    免费后端可能被限流。把 `SEARCH_BACKENDS` 改成 `bing,duckduckgo`，或配置 `TAVILY_API_KEY`。
+
+8. **PDF 抓下来只有数字、没有中文（导致"查不到精确值"）**
+   中文 PDF 的字体通常要靠 CMap 才能映射成 Unicode，`pdf-parse` 没给 pdf.js 传 CMap 目录，中文会整段丢失、只剩数字和英文。现在由 `src/core/pdf/extract.ts` 兜底：抽字不完整或 `keyword` 没命中时，自动改用 `pdfjs-dist` + `pdfjs-dist/cmaps` 重抽；`web_fetch` 报错信息里会带上两个引擎各抽到多少字符，便于判断。若两边都为空，说明是扫描图片型 PDF（没有文本层），需要换 HTML 来源或走 OCR。
