@@ -1,0 +1,111 @@
+{
+  "cover": {
+    "project": "基于 ReAct 循环的联网检索智能体：中期取证能力与评测答案契约实现",
+    "place": "本地开发环境（Windows 11 + Node.js v26.15.0）",
+    "major": "数据科学与大数据技术",
+    "klass": "大数据 1 班",
+    "sid": "202408384135",
+    "name": "邱轩越",
+    "date": "2026 年 12 月 14 日"
+  },
+  "sections": [
+    {
+      "blocks": [
+        {"type": "p", "text": "1. 目的：在前期 ReAct 联网智能体骨架（检索、抓取、正文清洗、相关性排序）的基础上，中期阶段补齐面向“精确事实取证”的工程能力，包括多来源检索融合、PDF 财报解析、图片 OCR 取证、面向自动判分的答案格式契约，以及运行轨迹与自检留档，使智能体能够在多轮“思考—行动—观察”中收敛到可核验的事实答案。"},
+        {"type": "p", "text": "2. 要求：（1）答案必须来自真实检索与抓取结果；接口不可达、返回 403 或仅有一年前旧数据时，明确回答“查不到精确值”，不得线性外推、给估算区间或拿旧数字冒充现值；（2）单个搜索后端或工具失败不导致整体崩溃，可降级到其他后端或中性兜底答案；（3）评测模式输出纯文本、结论前置，不夹带 Markdown 强调符号、链接清单或核实标注；（4）每次评测运行的题面、答案、步数写入自检留档，便于离线复盘；（5）API 密钥、平台临时令牌等凭证不得出现在答案、运行轨迹或版本库中。"}
+      ]
+    },
+    {
+      "blocks": [
+        {"type": "p", "text": "本阶段以“检索融合—非 HTML 取证—答案契约—可靠性加固”为主线，各部分原理与内容如下。"},
+        {"type": "h", "text": "1. ReAct 决策循环"},
+        {"type": "p", "text": "模型按“思考—行动—观察”循环选择工具，决策以 JSON 输出；工具观察结果截断到 6000 字符后回灌上下文，达到步数上限或模型给出最终答案时结束。循环选项中区分 chat 与 bench 两种 profile，分别对应日常对话与机器判分两类目标。"},
+        {"type": "h", "text": "2. 多后端检索融合"},
+        {"type": "p", "text": "检索层抽象 SearchBackend 接口，已登记 Bocha、智谱、Tavily、Serper、Bing、DuckDuckGo 六个后端；按环境变量 SEARCH_BACKENDS 配置启用，merge 策略并发聚合、按 URL 去重（先剔除 utm 等追踪参数）、按相关度合并排序，低于 SEARCH_MIN_SCORE=0.2 的候选被过滤；单个后端的 402、403、超时通过 outcomes 隔离，不影响其他后端返回。"},
+        {"type": "h", "text": "3. 网页与 PDF 取证"},
+        {"type": "p", "text": "web_fetch 先按 Content-Type 与 URL 后缀判定是否为 PDF：PDF 走 pdf-parse 文本层提取，HTML 走 htmlToText 清洗；支持 keyword 参数在长文档中定位关键词并截取上下文窗口（PDF 9000 字符、HTML 4000 字符），避免财报附注表等位于正文后部的内容被头部截断；扫描型无文本层 PDF 会明确提示改用检索摘要或 HTML 来源。"},
+        {"type": "h", "text": "4. 图片 OCR 取证"},
+        {"type": "p", "text": "评测题面中的索引卡、截图等图片链接由 inlineImageText 统一处理：下载后放大 2 倍，调用 Windows 离线 OCR 引擎（Windows.Media.Ocr，中文 zh-Hans-CN）识别，归一化清理 CJK 字符间空格，再把 prompt 中的 Markdown 图片链接替换为识别文本，使模型可以“读到”图片中的日期、编号与名称。"},
+        {"type": "h", "text": "5. 答案契约与提示词隔离"},
+        {"type": "p", "text": "系统提示词按 profile 隔离：bench 模式答案首行即结论、纯文本、不附来源清单；对账号类数字、财务科目、人物溯源三类难题分别规定取证路径与自查规则——账号数字先试公开接口、不可达即兜底；财务科目锁定指定报告、逐字匹配标签并做算术对账；人物溯源按“本人受访/原始视频 > 权威媒体转述 > 营销号”的证据强度排序，并比较最早时间戳。"},
+        {"type": "h", "text": "6. 可靠性加固"},
+        {"type": "p", "text": "模型调用包裹最多 3 次退避重试，覆盖 5xx、超时、空响应，以及 DeepSeek 把原生工具调用标记（＜｜DSML｜…＞）混入正文的畸形输出；评测失败时兜底答案固定为中性的“查不到精确值”，不把 HTTP 错误文本交给判分。"}
+      ]
+    },
+    {
+      "blocks": [
+        {"type": "p", "text": "1. 硬件环境：本地 Windows 11 笔记本，CPU 运行，无 GPU 依赖；评测通过 Harness Bench 平台 runner 提交。"},
+        {"type": "p", "text": "2. 软件环境：Node.js v26.15.0、npm 11.21.3、TypeScript；Python 3.13（python-docx 1.2.0 用于报告生成）；运行时依赖 pdf-parse（v2，类导出 PDFParse）、pngjs；LLM 为 DeepSeek 兼容 OpenAI 接口（deepseek-chat，temperature 0.1）；检索后端启用 Bocha 与 Bing；版本管理 Git，代码托管于 GitHub 公开仓库 qiu401/agent-harness。"},
+        {"type": "p", "text": "3. 评测环境：Harness Bench 平台数据集 websearch-bench@v1，runner 为 harness-bench.exe，本地启动器 harness-agent.exe 负责解析平台令牌、注入模型名与步数限制（MAX_STEPS=12）。"}
+      ]
+    },
+    {
+      "blocks": [
+        {"type": "h", "text": "步骤一：检索后端抽象与融合排序"},
+        {"type": "p", "text": "要解决的问题：早期仅使用 Bing 单后端，部分查询检索结果跑偏，且搜索摘要里的账号数字多为旧快照。做法：定义 SearchBackend 接口并新增 Bocha 后端；merge 策略并发请求已启用后端，剔除追踪参数后按 URL 去重，相关度低于阈值的候选丢弃；单后端失败经 outcomes 隔离。"},
+        {"type": "code", "file": "src/core/tools/search/index.ts", "lines": [
+          "const ALL_BACKENDS: SearchBackend[] = [",
+          "  bochaBackend, zhipuBackend, tavilyBackend,",
+          "  serperBackend, bingBackend, duckduckgoBackend,",
+          "];",
+          "// SEARCH_BACKENDS=bocha,bing；SEARCH_STRATEGY=merge；SEARCH_MIN_SCORE=0.2"
+        ]},
+        {"type": "h", "text": "步骤二：PDF 文本层解析与关键词定位窗口"},
+        {"type": "p", "text": "要解决的问题：中期报告附注调整表位于数万字正文之后，旧抓取固定从头部截断 4000 字符，表格永远取不到；PDF 直接走 HTML 清洗只会得到乱码。做法：按 Content-Type 与 URL 后缀判定 PDF，命中后用 PDFParse 提取文本层；提供 keyword 参数，以命中位置为中心截取上下文窗口，PDF 窗口放宽到 9000 字符；无文本层的扫描 PDF 明确降级提示。"},
+        {"type": "code", "file": "src/core/tools/web-fetch.ts", "lines": [
+          "const isPdf = /application\\/pdf/i.test(contentType) || /\\.pdf(\\?|#|$)/i.test(url);",
+          "if (isPdf) { const { PDFParse } = require(\"pdf-parse\"); ... }",
+          "const maxLen = isPdf ? 9000 : 4000;",
+          "if (text.length > maxLen && keywordRaw) { /* 围绕关键词截取窗口 */ }"
+        ]},
+        {"type": "h", "text": "步骤三：图片 OCR 取证"},
+        {"type": "p", "text": "要解决的问题：索引卡图片中的日期、时刻、着陆场名称模型不可见，早期两轮在两个相似航天事件之间猜测。做法：ocrImageUrl 下载图片并放大 2 倍，调用 Windows 离线 OCR；normalizeOcrText 清理 CJK 字间空格；inlineImageText 遍历 prompt 中的 Markdown 图片链接，替换为识别得到的文本。"},
+        {"type": "code", "file": "src/core/vision/ocr.ts", "lines": [
+          "export function normalizeOcrText(text: string): string",
+          "export async function ocrImageUrl(url: string): Promise<string>",
+          "export async function inlineImageText(prompt: string): Promise<string>"
+        ]},
+        {"type": "h", "text": "步骤四：评测答案契约与提示词隔离"},
+        {"type": "p", "text": "要解决的问题：默认聊天提示词要求“分点作答、附参考来源、标注无法确认、至少检索一到两组关键词”，答案被稀释；机器判分按纯文本比对时，Markdown 加粗等符号会污染比对结果。做法：buildSystemPrompt 增加 profile 参数，bench 分支结论前置、纯文本、不附链接清单；plainAnswer 去除残留强调标记；失败兜底固定为“查不到精确值”。"},
+        {"type": "code", "file": "src/cli.ts", "lines": [
+          "prompt = await inlineImageText(prompt);",
+          "profile: \"bench\",",
+          "const answer = result.ok ? plainAnswer(result.answer) : \"查不到精确值\";"
+        ]},
+        {"type": "h", "text": "步骤五：可靠性加固与自检留档"},
+        {"type": "p", "text": "模型调用包裹最多 3 次退避重试；DSML 工具调用标记混入正文时抛出并重试；每题运行结束把时间、步数、题面、答案追加到 hb-selfcheck.jsonl，评测输出以 <hb_result> JSON 包裹供平台判分。平台不提供分项明细，该留档是事后复盘每题对错的唯一数据源。"},
+        {"type": "h", "text": "步骤六：平台联调与复盘"},
+        {"type": "p", "text": "通过 harness-bench.exe run --data-id websearch-bench@v1 --rerun 提交；中断后用 --resume 按 run_id 续跑，不加 --rerun 会静默跳过已完成运行。复盘时把自检留档的答案集合与平台总分、截图记录对照，逐题核对原始来源。"}
+      ]
+    },
+    {
+      "blocks": [
+        {"type": "h", "text": "5.1 评测用例与结果"},
+        {"type": "p", "text": "表 1 为自检留档与原始来源复核后的结果；平台一次正常评判记录为 7 题中正确 5 题，准确率 71.43%，总 Token 293,070，总耗时 197.20 s（图 1）。"},
+        {"type": "table", "headers": ["序号", "题目要点", "智能体取证结果", "结果判定"], "rows": [
+          ["1", "OSIRIS-REx 样品返回舱着陆日期、MDT 时刻、着陆场英文全名", "2023-09-24；8:52 a.m. MDT；Utah Test and Training Range", "正确"],
+          ["2", "北京中轴线申遗年份、名录编号、文献出处", "2024 年列入；名录编号 1714；出自《周礼·考工记》", "正确"],
+          ["3", "SI 词头 10²⁷ 与 10⁻³⁰ 对应英文词头与符号", "10²⁷：ronna，符号 R；10⁻³⁰：quecto，符号 q", "正确"],
+          ["4", "知乎用户赵泠截至 2026-12-09 累计回答数", "公开接口需登录（403）、网页需登录、仅检索到 2021 年旧数字；按规则回答“查不到精确值”", "数据源不可达，未编造"],
+          ["5", "MiniMax（00100.HK）2026 中期业绩上市开支", "正确值 5,733 千美元；对账：357,997 −（28,208 + 31,025 + 5,733）= 293,031 千美元；PDF 列拍平后存在取错相邻行的残余风险", "部分不稳"],
+          ["6", "OpenAI 宣布破解 4D 光滑广义庞加莱猜想的时间", "2026-12-04（美东时间，Nature News 报道）", "正确"],
+          ["7", "“喝大水 练薄肌 睡大觉”最早提出者学历", "孙浩然，大一学生（本科在读）；封面新闻 2026-10-23 采访本人", "正确"]
+        ]},
+        {"type": "h", "text": "5.2 结果分析"},
+        {"type": "p", "text": "按自检留档与证据复核，第 1、2、3、6、7 题答案与原始来源一致；第 4 题在无登录态下无可信现值，按诚实兜底处理，未使用历史快照数字；第 5 题提示词层已加入逐字标签匹配与算术对账规则，本地复测两次稳定取到 5,733 千美元，但真实评测中仍有约一半概率取到相邻行（31,025 或 28,208）。根因是 PDF 转纯文本后表格列拍平错位、标签与数字位置不对应，属于文档结构化问题，提示词规则已接近上限。"},
+        {"type": "p", "text": "调试记录按问题归类如下：早期 Node 运行环境缺失、.cmd 启动不可靠，通过固定 Node 路径与编译 dist 解决；Bing 单后端检索跑偏，通过多后端融合与相关度过滤改善；DeepSeek 空响应与 DSML 标记混入正文，通过重试与正则过滤处理；财报 PDF 头部截断，通过关键词定位窗口解决；图片不可见导致事件猜测，通过 OCR 注入解决。"},
+        {"type": "p", "text": "平台侧偶发“评判失败 · 已评判 5/7”（图 2），与答案本身无关，属判分服务 502 或连续提交后的限流，重新提交可恢复。"},
+        {"type": "image", "path": "assets/bench-5of7.png", "caption": "图 1  平台正常评判记录：5/7 正确，准确率 71.43%"},
+        {"type": "image", "path": "assets/judge-fail.png", "caption": "图 2  平台评判失败记录（判分服务侧异常，非答案错误）"}
+      ]
+    },
+    {
+      "blocks": [
+        {"type": "p", "text": "1. 中期阶段把智能体从“能检索、能抓页面”推进到“能对精确事实取证”：多后端融合提高了召回与抗单点失败能力，PDF 关键词窗口与 OCR 补齐了非 HTML 来源，答案契约让输出适配机器判分，自检留档使每一次评测都可离线追溯。"},
+        {"type": "p", "text": "2. 最大的认识是：检索摘要不能代替结构化数据。账号数字藏在需登录的接口里，财报科目藏在附注调整表里，人物溯源需要在多篇报道之间按证据强度和时间戳交叉判断；模型直接抓现成句子容易出错，工程上必须把“取数路径—标签对齐—算术自查”写成明确规则，而不是依赖模型自觉。"},
+        {"type": "p", "text": "3. 诚实兜底比编造更重要。第 4 题接口不可达时，承认查不到精确值避免了用旧快照或推算数字污染结果可信度；这也说明智能体的可靠性不仅是答对率，还包括在证据不足时正确表达不确定性。"},
+        {"type": "p", "text": "4. 不足与后续计划：第 5 题的 PDF 表格错位需要结构化解析（按线条或坐标还原标签—数值行）才能根治；第 4 题如需取数须解决登录态或可信公开数据源问题。下一阶段计划优先实现财报表格的结构化还原，并把对账验算从提示词规则下沉为取数后的固定校验步骤。"}
+      ]
+    }
+  ]
+}

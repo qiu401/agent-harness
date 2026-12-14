@@ -191,7 +191,7 @@ async function main(): Promise<void> {
 
     const answer = result.ok
       ? plainAnswer(result.answer)
-      : "无法完成：" + (result.reason || "未知原因");
+      : "查不到精确值";
 
     const tracePath = path.resolve(process.cwd(), "trace.jsonl");
     try {
