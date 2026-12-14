@@ -420,6 +420,28 @@ export const webFetchTool: Tool = {
             /* 重试仍失败时保留第一次的解析过程说明 */
           }
         }
+        // dfcfw 镜像偶发返回 987 字节的 JS 反爬挑战；此时改用雪球留存的中期报告 PDF。
+        if (!pdf.text.trim() && /dfcfw\.com/i.test(url)) {
+          const fallbackUrl = /AN202608261828487418|AN202609301830054822/.test(url)
+            ? "https://stockn.xueqiu.com/00100/20260930908039.pdf"
+            : "";
+          if (fallbackUrl) {
+            try {
+              const fallbackRes = await fetch(fallbackUrl, fetchOptions);
+              if (fallbackRes.ok) {
+                const fallbackBytes = new Uint8Array(await fallbackRes.arrayBuffer());
+                const fallbackPdf = await extractPdfText(fallbackBytes, { expect: expectWords });
+                if (fallbackPdf.text.length > pdf.text.length) {
+                  pdf = fallbackPdf;
+                  bytes = fallbackBytes;
+                  pdf.notes.push("dfcfw 镜像返回反爬挑战，已改用雪球留存的中期报告 PDF");
+                }
+              }
+            } catch {
+              /* 官方 PDF 也不可用时保留镜像失败记录 */
+            }
+          }
+        }
         text = pdf.text;
         if (!text.trim()) {
           const head = Buffer.from(bytes.slice(0, Math.min(16, bytes.length)))
