@@ -2,6 +2,40 @@ import fetch from "node-fetch";
 import { Tool, ToolResult } from "./types";
 
 /** HTML 转纯文本：去掉脚本、样式、标签，压缩空白 */
+/**
+ * 按响应头/网页 meta 里声明的字符集解码。
+ * 很多国内站点（证券之星、部分港媒）只把 charset 写在 <meta> 里、响应头不带，
+ * node-fetch 的 res.text() 一律按 UTF-8 解，整页就成乱码——直接导致丢分。
+ */
+function decodeResponse(buf: ArrayBuffer, contentType: string): string {
+  const bytes = new Uint8Array(buf);
+  let charset = "";
+
+  const fromHeader = /charset\s*=\s*["']?([^\s;"']+)/i.exec(contentType || "");
+  if (fromHeader) charset = fromHeader[1];
+
+  if (!charset) {
+    const head = Buffer.from(bytes.slice(0, 2048)).toString("latin1");
+    const fromMeta = /<meta[^>]+charset\s*=\s*["']?([^\s;"'/>]+)/i.exec(head);
+    if (fromMeta) charset = fromMeta[1];
+  }
+
+  charset = (charset || "").toLowerCase().trim();
+  if (!charset || charset === "utf-8" || charset === "utf8") {
+    return Buffer.from(bytes).toString("utf8");
+  }
+  if (charset === "gb2312" || charset === "gbk" || charset === "x-gbk") charset = "gbk";
+  if (charset === "gb18030") charset = "gb18030";
+
+  try {
+    // Node 22 自带完整 ICU，GBK / GB18030 都能解
+    const decoder = new TextDecoder(charset);
+    return decoder.decode(bytes);
+  } catch {
+    return Buffer.from(bytes).toString("utf8");
+  }
+}
+
 function htmlToText(html: string): string {
   return html
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -352,7 +386,7 @@ export const webFetchTool: Tool = {
 
       const contentType = res.headers.get("content-type") || "";
       const isPdf = /application\/pdf/i.test(contentType) || /\.pdf(\?|#|$)/i.test(url);
-      const body = isPdf ? "" : await res.text();
+      const body = isPdf ? "" : decodeResponse(await res.arrayBuffer(), contentType);
 
       let text: string;
       let extracted = "";
