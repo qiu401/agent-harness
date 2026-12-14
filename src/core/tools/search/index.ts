@@ -152,7 +152,7 @@ function minScore(): number {
 }
 
 /** 对融合结果做相关性打分、过滤与排序；全部低于阈值时回退保留得分最高的几条 */
-function rankByRelevance(query: string, items: SearchResultItem[], limit: number): SearchResultItem[] {
+export function rankByRelevance(query: string, items: SearchResultItem[], limit: number): SearchResultItem[] {
   if (items.length === 0) return items;
 
   const scored = items.map((it) => ({ ...it, score: relevanceScore(query, it) }));

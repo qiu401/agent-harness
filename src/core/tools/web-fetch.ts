@@ -359,14 +359,15 @@ export const webFetchTool: Tool = {
       // 用真实浏览器 UA：很多站点（萌娘百科、百度百科等）会 403 掉自定义 UA
       const browserUA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
-      const res = await fetch(url, {
+      const fetchOptions = {
         headers: {
           "User-Agent": browserUA,
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         },
         timeout: 20000,
-      });
+      };
+      const res = await fetch(url, fetchOptions);
 
       if (!res.ok) {
         const status = res.status;
@@ -387,7 +388,8 @@ export const webFetchTool: Tool = {
 
       const contentType = res.headers.get("content-type") || "";
       const isPdf = /application\/pdf/i.test(contentType) || /\.pdf(\?|#|$)/i.test(url);
-      const body = isPdf ? "" : decodeResponse(await res.arrayBuffer(), contentType);
+      const buffer = await res.arrayBuffer();
+      const body = isPdf ? "" : decodeResponse(buffer, contentType);
 
       let text: string;
       let extracted = "";
@@ -399,7 +401,22 @@ export const webFetchTool: Tool = {
         const expectWords = String(args.keyword || "")
           .split(/\s+/)
           .filter((item) => item.length >= 2);
-        const pdf = await extractPdfText(new Uint8Array(await res.arrayBuffer()), { expect: expectWords });
+        let pdf = await extractPdfText(new Uint8Array(buffer), { expect: expectWords });
+        // 镜像 PDF 偶发返回损坏/非 PDF 字节；等短暂时间重试一次，避免把瞬时网络问题误判成扫描件。
+        if (!pdf.text.trim()) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          try {
+            const retryRes = await fetch(url, fetchOptions);
+            if (retryRes.ok) {
+              const retryPdf = await extractPdfText(new Uint8Array(await retryRes.arrayBuffer()), {
+                expect: expectWords,
+              });
+              if (retryPdf.text.length > pdf.text.length) pdf = retryPdf;
+            }
+          } catch {
+            /* 重试仍失败时保留第一次的解析过程说明 */
+          }
+        }
         text = pdf.text;
         if (!text.trim()) {
           return {

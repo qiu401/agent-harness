@@ -1,5 +1,15 @@
 import { Tool, ToolResult } from "./types";
-import { multiSearch } from "./search";
+import { multiSearch, rankByRelevance } from "./search";
+
+/** 从首条摘要里抽取带引号的口号/理论名，作为溯源题的第二条检索线索 */
+function extractQuotedPhrase(items: Array<{ title?: string; content?: string }>): string {
+  for (const item of items) {
+    const text = `${item.title || ""} ${item.content || ""}`;
+    const match = text.match(/[“"]([^”"]{8,32})[”"]/);
+    if (match) return match[1].trim();
+  }
+  return "";
+}
 
 /** 判断问题是否属于强时效/热门榜单类查询 */
 function isTimeSensitive(query: string): boolean {
@@ -98,6 +108,31 @@ export const webSearchTool: Tool = {
     if (!days && isTimeSensitive(originalQuery)) days = 30;
 
     const result = await multiSearch(query, limit, { days });
+
+    // 溯源题常被相邻话题或二手头衔带偏：补“记者采访本人”和摘要里的原话口号两条检索线索。
+    const originQuestion = /提出者|是谁|谁说的|原创|出处|学历|教育背景/.test(originalQuery);
+    const hasInterviewTerm = /采访|记者|本人/.test(query);
+    if (originQuestion) {
+      const extraQueries: string[] = [];
+      if (!hasInterviewTerm) extraQueries.push(query + " 记者 采访 本人");
+      const quotedPhrase = extractQuotedPhrase(result.items);
+      if (quotedPhrase) extraQueries.push(`"${quotedPhrase}" 提出者 学历`);
+
+      const extras = await Promise.all(extraQueries.map((q) => multiSearch(q, limit, { days })));
+      const seen = new Set(result.items.map((it) => it.url));
+      for (const extra of extras) {
+        for (const item of extra.items) {
+          if (!seen.has(item.url)) {
+            seen.add(item.url);
+            result.items.push(item);
+          }
+        }
+        result.outcomes.push(...extra.outcomes);
+      }
+      if (extraQueries.length > 0) {
+        result.items = rankByRelevance(query + " " + extraQueries.join(" "), result.items, limit);
+      }
+    }
 
     if (result.outcomes.length === 0) {
       return {
