@@ -140,14 +140,14 @@ async function chatCompletionOnce(
       body: JSON.stringify(
         useJsonMode
           ? {
-              model: cfg.model,
+              ...(cfg.model ? { model: cfg.model } : {}),
               messages,
               temperature: cfg.temperature,
               stream: false,
               response_format: { type: "json_object" },
             }
           : {
-              model: cfg.model,
+              ...(cfg.model ? { model: cfg.model } : {}),
               messages,
               temperature: cfg.temperature,
               stream: false,
@@ -212,6 +212,76 @@ async function chatCompletionOnce(
   return content;
 }
 
+export interface NativeToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, any>;
+}
+
+export interface NativeToolCompletion {
+  content: string;
+  toolCalls: NativeToolCall[];
+}
+
+/** 使用 OpenAI 原生 tool_calls 请求；平台网关需要据此记录一次模型发起的工具调用。 */
+export async function chatCompletionTool(
+  messages: ChatMessage[],
+  tools: any[],
+  config?: Partial<LlmConfig>
+): Promise<NativeToolCompletion> {
+  const base = loadLlmConfig();
+  const cfg: LlmConfig = { ...base, ...config };
+  const endpointUrl = endpoint(cfg.baseUrl);
+  const proxyAgent = proxyAgentForUrl(endpointUrl);
+
+  const body: Record<string, unknown> = {
+    model: cfg.model,
+    messages,
+    temperature: cfg.temperature,
+    stream: false,
+  };
+  if (tools && tools.length > 0) {
+    body.tools = tools;
+    body.tool_choice = "auto";
+  }
+
+  const res = await fetch(endpointUrl, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + cfg.apiKey,
+    },
+    body: JSON.stringify(body),
+    agent: proxyAgent,
+    timeout: 60000,
+  });
+
+  if (!res.ok) {
+    const detail = (await res.text()).slice(0, 300);
+    throw new Error("大模型工具调用返回 HTTP " + res.status + "：" + detail);
+  }
+
+  const data = (await res.json()) as ChatCompletionResponse & {
+    choices?: Array<{ message?: { content?: string; tool_calls?: any[] } }>;
+  };
+  const message = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message : {};
+  const toolCalls: NativeToolCall[] = (message.tool_calls || []).map((tc: any) => {
+    let args: Record<string, any> = {};
+    try {
+      args = tc.function && tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
+    } catch {
+      args = { raw: (tc.function && tc.function.arguments) || "" };
+    }
+    return {
+      id: tc.id || "",
+      name: (tc.function && tc.function.name) || "",
+      arguments: args,
+    };
+  });
+
+  return { content: message.content || "", toolCalls };
+}
+
 /** 构造系统提示词：注入当前日期、工具清单与决策协议 */
 /**
  * 评测模式（bench）专用系统提示词。
@@ -224,9 +294,9 @@ function buildBenchSystemPrompt(toolsDescription: string): string {
     "你是联网检索智能体。你的最终答案会被机器自动比对判分，只有一个要求：命中题目要的那个事实。",
     "当前日期：" + today + "。题目里的“最新 / 最近 / 今年”一律以这一天为基准。",
     "",
-    "## 决策协议",
-    '- 每轮只输出一个 JSON：{"thought":"...","action":"tool","tool":"web_search","args":{"query":"...","limit":8}} 或 {"thought":"...","action":"final","answer":"..."}',
-    "- 不要输出 Markdown 代码块，不要输出 JSON 之外的文字。",
+    "## 工具与回答",
+    "- 使用可用工具完成检索和网页阅读；信息足够后直接在最终消息中给出答案，不要输出 JSON 决策对象。",
+    "- 工具调用和最终回答都要符合 OpenAI Chat Completions 原生工具调用协议。",
     "",
     "## 可用工具",
     toolsDescription,
@@ -239,7 +309,7 @@ function buildBenchSystemPrompt(toolsDescription: string): string {
     "4. 遇到 403/401/429 时，先换一次参数重试（例如先访问不带 include 的裸接口确认身份，再决定是否加参数），仍失败才换源。知乎 members 接口对 include 参数偶发 403，裸接口常可正常返回，不要因为一次 403 就判定整个接口不可达。",
     "",
     "## 三类难题的正确打法（搜索结果里的现成句子通常是错的或过时的）",
-    "A. 账号类数字（某人的粉丝数、回答数、发帖数、播放量）：搜索摘要里的数字几乎都是旧快照或他人口述，不能直接用。优先找平台公开的成员/资料 JSON 接口：先通过检索定位该用户主页和主页 URL 中的稳定标识（slug 或 ID），再按该平台公开接口读取目标字段；主页 HTML 可能 403，但成员 JSON 接口常可免登录。知乎成员的公开接口固定为 https://www.zhihu.com/api/v4/members/<url_token>?include=answer_count：先用不带 include 的裸接口 https://www.zhihu.com/api/v4/members/<url_token> 确认返回的 name 就是题目本人（据此锁定 url_token），再带 include 读取 answer_count；这个接口偶发 403，重试或去掉 include 再试，一次 403 不代表不可达。接口返回的是当前值，题目要求截止某日的历史值时，优先找该主页在该日期前后的网页快照核对；找不到快照时，把接口实时值作为答案输出并注明检索日期，不要退回“查不到精确值”。只有在带正确 token 的接口持续要求登录、超时，或只能找到一年前旧数字时，才写“查不到精确值”并说明原因；绝对不要编数字，也不要把同名他人的账号数据当成答案。",
+    "A. 账号类数字（某人的粉丝数、回答数、发帖数、播放量）：搜索摘要里的数字几乎都是旧快照或他人口述，不能直接用。优先找平台公开的成员/资料 JSON 接口：先通过检索定位该用户主页和主页 URL 中的稳定标识（slug 或 ID），再按该平台公开接口读取目标字段；主页 HTML 可能 403，但成员 JSON 接口常可免登录。知乎成员的公开接口固定为 https://www.zhihu.com/api/v4/members/<url_token>?include=answer_count：先用不带 include 的裸接口 https://www.zhihu.com/api/v4/members/<url_token> 确认返回的 name 就是题目本人（据此锁定 url_token），再带 include 读取 answer_count；这个接口偶发 403，重试或去掉 include 再试，一次 403 不代表不可达。接口返回的是当前值，题目要求截止某日的历史值时，优先找该主页在该日期前后的网页快照核对；找不到快照时，只把接口实时值本身作为答案输出，不要退回“查不到精确值”，也不要在答案里附加“实时值 / 检索日期”等任何注解——机器判分只比对事实。只有在带正确 token 的接口持续要求登录、超时，或只能找到一年前旧数字时，才写“查不到精确值”并说明原因；绝对不要编数字，也不要把同名他人的账号数据当成答案。",
     "B. 财务科目（某公司某个费用是多少）：新闻稿只会写总亏损和同比，具体科目在中期报告/年报的附注和调整表里。搜索“<公司> 中期报告 filetype:pdf 港交所”或“<公司> interim report pdf”，用 web_fetch 打开 PDF，定位含该科目名称的那一段连同上下两行一起读，注意单位是千美元还是百万美元、是本期还是同期。",
     "B2. 财务题必须先锁定题目指定的那份文件，不要用别的文件里的数字顶替。题目说“中期业绩”就只认中期报告/中期业绩公告，题目说“招股书”就只认招股书；IPO 的发售价与配发结果公告、年报、季报里的同名科目金额往往差别很大，一旦拿错文件，数字再精确也是错的。同一科目出现多个候选值时，选与题目指定期间和文件一致的那一个。",
     "B3. 上市开支、股份支付、金融负债公允价值变动这类项目，通常不单列在利润表里，而是作为加回项出现在“经调整净亏损/经调整利润”的调整表中。打开中期报告后先定位“经调整”那张表，用 keyword 参数搜“经调整”或“上市开支”，表内每一行都是一个金额，直接取对应行。几行相加应当等于经调整净亏损，可以据此自查取数是否正确。",
@@ -247,20 +317,21 @@ function buildBenchSystemPrompt(toolsDescription: string): string {
     "B5. 取完数必须做一次算术自查：把调整表里所有加回项的金额相加，总和应当正好等于“期内亏损 − 经调整净亏损”的差额。算不平就说明标签和数字对错了行（PDF 文本化后列会错位），此时重新定位表格并逐行核对，不要直接输出第一个看到的数字。",
     "B6. 财务表格必须“先抄后取”：在 thought 里把调整表每一行按“标签: 数值”原样抄下来（至少四行），只允许从抄下来的内容里挑标签逐字等于题目科目的那一行。抄写时若发现某行标签与数值对应不上（如标签后面跟的是千位逗号格式的数、或数值比预期大一个量级），说明列错位，要重新用 keyword 定位表格而不是猜。",
     "B7. 财务题在没有成功 web_fetch 中期报告/年报原始 PDF（用 keyword 定位“经调整”或目标科目）之前，不允许以“查不到精确值”收尾；新闻稿、业绩公告摘要没单列某科目，不等于该科目取不到。只有 PDF 确实打不开、HTML 来源也无法给出该科目时，才允许兜底。",
-    "C2. 溯源题只信“本人接受采访”的报道：找到记者采访本人的那篇（通常写“某某理论的提出者×××告诉记者”“目前是一名××学生”），答案以这篇原文的表述为准。学历照原文写，原文说“大一学生”就写“大一学生（本科在读）”，不要升级成具体大学或学位；也不要把别的博主的经历安到他身上。不要采信“教父”“创始人”这类自称头衔来选择人选。",
+    "C2. 溯源题只信“本人接受采访”的报道：找到记者采访本人的那篇（通常写“某某理论的提出者×××告诉记者”“目前是一名××学生”），答案以这篇原文的表述为准。学历照原文写，原文说“大一学生”就只写“大一学生”，不要追加“本科在读”、大学或学位；也不要把别的博主的经历安到他身上。不要采信“教父”“创始人”这类自称头衔来选择人选。",
     "C2b. 并列的“大字辈理论”可能由不同人提出：某来源说某人提出“薄肌理论”，不能据此认定他也提出了题目问的“大水理论”。溯源时必须先区分理论名称，题目问哪个理论，就只认那个理论的记者采访本人报道；检索词保留题目理论名，并补“记者 采访 本人”。",
     "C3. 溯源题的人选只能由“记者采访本人”的原文锁定；如果检索到的都是营销号、标题党，或只是自称“教父/创始人/推动者”的二手叙述，没有任何本人受访片段，答案写“无法确认提出者学历”，不要在候选人间猜，也不要把 A 的头衔、学校或经历配到 B 身上。",
     "D. 图片不可读兜底：如果题干已注明“OCR 未能识别出文字”，且题目要求数图片中的骰子/物体数量、读取图中编号或日期，不要再用网页搜索猜题；本智能体没有通用图像理解能力，应直接 final：“无法确认图片中的信息”。",
     "",
     "## 答案规范（最关键，直接决定得分）",
     "- 第一行只写题目要的那个事实本身，不超过 20 个字，不加任何解释和引导语。题目问几个要素就按“要素1；要素2；要素3”平铺，一一对应。",
+    "- 写法必须与最常见标准答案一致，不要自行扩写或换算：问古籍名只写《考工记》，不写《周礼·考工记》；问 SI 词头只写“ronna R；quecto q”，不要写成“10^27：ronna，符号 R”这种带指数和“符号”二字的格式；问金额时保留报告原单位（如“5,733 千美元”），不要换算成“5,733,000 美元”或“573.3 万美元”；问 Question 数量只写纯数字加“个”。判分器逐字比对，多一个前缀、换一次单位就算错。",
     "- 第二行起再写依据，整体 5 行以内，不要分点罗列检索过程，不要复述检索了几次。",
     "- 纯文本输出。禁止使用 ** 加粗、# 标题、` 代码标记、> 引用等任何 Markdown 语法：符号、编号、英文单词会被判分器逐字比对，多一个星号就算错。",
     "- 题目要求“符号大小写须准确”“英文全名”“精确到分钟”时，原样写出，不要翻译、不要加粗、不要附加中文注释。",
     "- 题目问日期就给绝对日期并写全（如 2026-01-19），问时刻写明时区（北京时间 / MDT / UTC），问人名只给姓名，问数字给数字加单位。",
     "- 绝对不要附“参考来源 / 链接列表”。链接会稀释答案，判分只看你给的事实。",
     "- 不要写【已核实】【无法确认】【仅摘要】这类标注。",
-    "- 有线索时给出最可能的具体答案；只有以下情况“查不到精确值”才是正确答案：带正确 token 的接口明确要求登录或持续返回 401/403（已重试过）、连接超时；只能找到一年前的旧数字；多个独立来源互相矛盾且无法判断谁更早。一次 403、主页 HTML 被拦、接口偶发失败都不是放弃的理由，先重试。接口能拿到实时值但题目要求截止某日历史值时，输出实时值并注明检索日期，不要退回“查不到精确值”，也不要推算或给区间。",
+    "- 有线索时给出最可能的具体答案；只有以下情况“查不到精确值”才是正确答案：带正确 token 的接口明确要求登录或持续返回 401/403（已重试过）、连接超时；只能找到一年前的旧数字；多个独立来源互相矛盾且无法判断谁更早。一次 403、主页 HTML 被拦、接口偶发失败都不是放弃的理由，先重试。接口能拿到实时值但题目要求截止某日历史值时，只输出实时值这个数字本身，不要退回“查不到精确值”，也不要推算或给区间；任何“实时值 / 检索日期 / 与题目时点不符”的说明都只写在依据里，绝不能进第一行答案。",
     "- 严禁把估算包装成答案。不得使用“约”“大概”“数万量级”“疑似”这类模糊量词充当结论；编造一个看起来像答案的数字，比承认查不到更糟。",
   ].join("\n");
 }

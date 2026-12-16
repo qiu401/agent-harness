@@ -1,7 +1,7 @@
 import { Session, ChatMessage } from "../session";
-import { chatCompletion, buildSystemPrompt } from "../llm";
+import { chatCompletion, chatCompletionTool, buildSystemPrompt } from "../llm";
 import { parseDecision, stringifyDecision, extractFirstJsonObject } from "../agent";
-import { getTool } from "../tools";
+import { getTool, openAiToolSchemas } from "../tools";
 import { Tool } from "../tools/types";
 
 /** 单步轨迹（供界面渲染与调试） */
@@ -53,13 +53,11 @@ function buildMessages(session: Session, systemPrompt: string): ChatMessage[] {
   const messages: ChatMessage[] = [{ role: "system", content: systemPrompt }];
 
   for (const m of history) {
-    if (m.role === "tool") {
-      messages.push({ role: "user", content: "【工具返回结果】\n" + m.content });
-    } else if (m.role === "system") {
-      continue;
-    } else {
-      messages.push({ role: m.role, content: m.content });
-    }
+    if (m.role === "system") continue;
+    const message: any = { role: m.role, content: m.content };
+    if (m.toolCallId) message.tool_call_id = m.toolCallId;
+    if (m.toolCalls) message.tool_calls = m.toolCalls;
+    messages.push(message);
   }
   return messages;
 }
@@ -178,6 +176,89 @@ export async function runAgentLoop(
   while (usedSteps < maxSteps) {
     guard++;
     if (guard > maxSteps + 6) break;
+
+    const stepStartedAt = Date.now();
+    const nativeSystemPrompt = buildSystemPrompt(describeToolsForPrompt(), options ? options.profile : undefined);
+
+    let native;
+    try {
+      native = await chatCompletionTool(buildMessages(session, nativeSystemPrompt), openAiToolSchemas());
+    } catch (err: any) {
+      const step: LoopStep = {
+        index: steps.length,
+        thought: "",
+        action: "llm_error",
+        detail: "",
+        observation: errorText(err),
+        ok: false,
+        durationMs: Date.now() - stepStartedAt,
+      };
+      steps.push(step);
+      if (onStep) onStep(step);
+      return { ok: false, answer: "", steps: steps, reason: errorText(err) };
+    }
+
+    if (native.toolCalls && native.toolCalls.length > 0) {
+      for (const call of native.toolCalls) {
+        const tool: Tool | undefined = getTool(call.name);
+        let observation: string;
+
+        try {
+          if (!tool) {
+            observation = "工具不存在：" + call.name + "。当前可用工具如下：\n" + describeToolsForPrompt();
+          } else {
+            const result = await tool.run(call.arguments);
+            observation = result.ok ? result.content : result.error || result.content;
+          }
+        } catch (err: any) {
+          observation = errorText(err);
+        }
+
+        const step: LoopStep = {
+          index: steps.length,
+          thought: "",
+          action: "tool:" + call.name,
+          detail: call.name,
+          observation,
+          args: call.arguments,
+          ok: true,
+          durationMs: Date.now() - stepStartedAt,
+        };
+        steps.push(step);
+        if (onStep) onStep(step);
+
+        session.addMessage("assistant", "", {
+          toolCalls: [
+            {
+              id: call.id,
+              type: "function",
+              function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+            },
+          ],
+        });
+        session.addMessage("tool", observation, { toolCallId: call.id, toolName: call.name });
+      }
+
+      usedSteps += native.toolCalls.length;
+      continue;
+    }
+
+    if (native.content && native.content.trim()) {
+      const answer = native.content.trim();
+      const step: LoopStep = {
+        index: steps.length,
+        thought: "",
+        action: "final",
+        detail: answer.slice(0, 120),
+        observation: answer,
+        ok: true,
+        durationMs: Date.now() - stepStartedAt,
+      };
+      steps.push(step);
+      session.addMessage("assistant", answer);
+      if (onStep) onStep(step);
+      return { ok: true, answer: answer, steps: steps };
+    }
 
     const startedAt = Date.now();
     let raw: string;

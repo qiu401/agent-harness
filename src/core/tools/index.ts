@@ -23,6 +23,27 @@ export function listTools(): Tool[] {
   return Object.values(TOOL_REGISTRY);
 }
 
+/** 生成 OpenAI Chat Completions 原生 tool schema，供平台网关记录工具调用 */
+export function openAiToolSchemas(): any[] {
+  return listTools().map((tool) => ({
+    type: "function",
+    function: {
+      name: tool.name,
+      description: tool.description,
+      parameters: {
+        type: "object",
+        properties: Object.fromEntries(
+          Object.entries(tool.parameters).map(([key, description]) => [
+            key,
+            { type: "string", description },
+          ])
+        ),
+        required: Object.keys(tool.parameters),
+      },
+    },
+  }));
+}
+
 /** 生成给大模型看的工具清单文本 */
 export function describeTools(): string {
   return listTools()

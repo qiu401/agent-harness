@@ -10,6 +10,9 @@ export type ChatRole = "system" | "user" | "assistant" | "tool";
 export interface ChatMessage {
   role: ChatRole;
   content: string;
+  toolCallId?: string;
+  toolName?: string;
+  toolCalls?: any[];
 }
 
 export interface SessionRecord extends ChatMessage {
@@ -38,8 +41,15 @@ export class Session {
   }
 
   /** 追加一条消息，同时写入轨迹文件 */
-  addMessage(role: ChatRole, content: string): void {
-    const record: SessionRecord = { role, content, at: new Date().toISOString() };
+  addMessage(role: ChatRole, content: string, meta?: { toolCallId?: string; toolName?: string; toolCalls?: any[] }): void {
+    const record: SessionRecord = {
+      role,
+      content,
+      at: new Date().toISOString(),
+      toolCallId: meta?.toolCallId,
+      toolName: meta?.toolName,
+      toolCalls: meta?.toolCalls,
+    };
     this.messages.push(record);
     try {
       fs.appendFileSync(this.tracePath, JSON.stringify(record) + "\n", "utf8");
@@ -60,6 +70,12 @@ export class Session {
 
   /** 取消息正文，供发给大模型的 messages 使用 */
   getMessages(): ChatMessage[] {
-    return this.messages.map((m) => ({ role: m.role, content: m.content }));
+    return this.messages.map((m) => ({
+      role: m.role,
+      content: m.content,
+      toolCallId: m.toolCallId,
+      toolName: m.toolName,
+      toolCalls: m.toolCalls,
+    }));
   }
 }
