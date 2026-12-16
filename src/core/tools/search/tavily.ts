@@ -1,5 +1,6 @@
 import fetch from "node-fetch";
 import { SearchBackend, SearchResultItem, SearchOptions } from "./types";
+import { proxyAgentForUrl } from "../../proxy";
 
 interface TavilyItem {
   title?: string;
@@ -47,6 +48,7 @@ export const tavilyBackend: SearchBackend = {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(requestBody),
+      agent: proxyAgentForUrl("https://api.tavily.com/search"),
       timeout: 15000,
     });
 

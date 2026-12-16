@@ -1,6 +1,7 @@
 import fetch from "node-fetch";
 import { SearchBackend, SearchResultItem } from "./types";
 import { cleanText, decodeEntities } from "./html-util";
+import { proxyAgentForUrl } from "../../proxy";
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -30,6 +31,7 @@ export const bingBackend: SearchBackend = {
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         Referer: "https://cn.bing.com/",
       },
+      agent: proxyAgentForUrl(url),
       timeout: 8000,
     });
 

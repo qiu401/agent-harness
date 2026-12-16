@@ -1,5 +1,6 @@
 import fetch from "node-fetch";
 import { SearchBackend, SearchResultItem, SearchOptions } from "./types";
+import { proxyAgentForUrl } from "../../proxy";
 
 /** 博查单条结果（仅声明用到的字段） */
 interface BochaItem {
@@ -64,6 +65,7 @@ export const bochaBackend: SearchBackend = {
         freshness: mapFreshness(options && options.days),
         summary: true,
       }),
+      agent: proxyAgentForUrl("https://api.bocha.cn/v1/web-search"),
       timeout: 15000,
     });
 

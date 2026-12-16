@@ -1,25 +1,39 @@
+import fs from "fs";
 import fetch from "node-fetch";
-import { HttpsProxyAgent } from "https-proxy-agent";
+import { proxyAgentForUrl } from "../proxy";
 import { ChatMessage, ChatRole } from "../session";
 
-function proxyAgentFor(targetUrl: string) {
-  const proxy =
-    process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || "";
-  if (!proxy) return undefined;
-
-  const noProxy = (process.env.NO_PROXY || process.env.no_proxy || "").toLowerCase();
-  if (noProxy === "*") return undefined;
-  let host = "";
+function debugLlmError(err: any, targetUrl: string) {
   try {
-    host = new URL(targetUrl).hostname.toLowerCase();
+    const record = {
+      at: new Date().toISOString(),
+      message: String((err && err.message) || err),
+      code: err && err.code ? String(err.code) : "",
+      stack: String((err && err.stack) || "").slice(0, 600),
+      targetHost: (() => {
+        try {
+          return new URL(targetUrl).hostname;
+        } catch {
+          return "";
+        }
+      })(),
+      proxy: {
+        https: Boolean(process.env.HTTPS_PROXY || process.env.https_proxy),
+        http: Boolean(process.env.HTTP_PROXY || process.env.http_proxy),
+        noProxy: Boolean(process.env.NO_PROXY || process.env.no_proxy),
+      },
+      caEnv: {
+        NODE_EXTRA_CA_CERTS: Boolean(process.env.NODE_EXTRA_CA_CERTS),
+        SSL_CERT_FILE: Boolean(process.env.SSL_CERT_FILE),
+        REQUESTS_CA_BUNDLE: Boolean(process.env.REQUESTS_CA_BUNDLE),
+        CURL_CA_BUNDLE: Boolean(process.env.CURL_CA_BUNDLE),
+      },
+    };
+    const debugPath = (process.env.TEMP || process.env.TMP || ".") + "/hb-llm-error.jsonl";
+    fs.appendFileSync(debugPath, JSON.stringify(record) + "\n", "utf8");
   } catch {
-    return new HttpsProxyAgent(proxy);
+    /* 调试留档失败不影响主流程 */
   }
-  const bypassed = noProxy
-    .split(",")
-    .map((item) => item.trim())
-    .some((entry) => entry && (host === entry || host.endsWith("." + entry)));
-  return bypassed ? undefined : new HttpsProxyAgent(proxy);
 }
 
 /**
@@ -91,7 +105,10 @@ export async function chatCompletion(
         /内容为空/.test(msg) ||
         /DSML|工具调用标记/.test(msg) ||
         /请求失败|fetch failed|timeout|socket|ECONNRESET|ETIMEDOUT/i.test(msg);
-      if (!retryable || i === maxAttempts) throw err;
+      if (!retryable || i === maxAttempts) {
+        debugLlmError(err, process.env.LLM_BASE_URL || "");
+        throw err;
+      }
       await new Promise((r) => setTimeout(r, 800 * i));
     }
   }
@@ -112,7 +129,7 @@ async function chatCompletionOnce(
     String(process.env.LLM_JSON_MODE || "on").toLowerCase() !== "off";
 
   const endpointUrl = endpoint(cfg.baseUrl);
-  const proxyAgent = proxyAgentFor(endpointUrl);
+  const proxyAgent = proxyAgentForUrl(endpointUrl);
   const send = async (useJsonMode: boolean) => {
     const res = await fetch(endpointUrl, {
       method: "POST",

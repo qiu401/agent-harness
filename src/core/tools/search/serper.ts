@@ -1,5 +1,6 @@
 import fetch from "node-fetch";
 import { SearchBackend, SearchResultItem } from "./types";
+import { proxyAgentForUrl } from "../../proxy";
 
 /** Serper 单条结果（仅声明用到的字段） */
 interface SerperItem {
@@ -45,6 +46,7 @@ export const serperBackend: SearchBackend = {
         gl: "cn",
         hl: "zh-cn",
       }),
+      agent: proxyAgentForUrl("https://google.serper.dev/search"),
       timeout: 12000,
     });
 

@@ -1,6 +1,7 @@
 /node_modules
 /dist
 /traces
+/trace.jsonl
 .env
 *.log
 agent.cmd

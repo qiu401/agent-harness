@@ -1,6 +1,7 @@
 import fetch from "node-fetch";
 import { Tool, ToolResult } from "./types";
 import { extractPdfText } from "../pdf/extract";
+import { proxyAgentForUrl } from "../proxy";
 
 /** HTML 转纯文本：去掉脚本、样式、标签，压缩空白 */
 /**
@@ -366,6 +367,7 @@ export const webFetchTool: Tool = {
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         },
+        agent: proxyAgentForUrl(url),
         timeout: 20000,
       };
       // 403/429/5xx 多为偶发风控或服务端抖动：先重试一次再决定是否放弃。

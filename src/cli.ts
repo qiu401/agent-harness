@@ -1,5 +1,6 @@
 import fs from "fs";
 import path from "path";
+import "./core/tls/trust";
 import { createRuntime } from "./app/runtime";
 import { startChat } from "./app/chat";
 import { getTool } from "./core/tools";
@@ -221,6 +222,15 @@ async function main(): Promise<void> {
         steps: steps.length,
         prompt: prompt,
         answer: answer,
+        proxy: {
+          https: Boolean(process.env.HTTPS_PROXY || process.env.https_proxy),
+          http: Boolean(process.env.HTTP_PROXY || process.env.http_proxy),
+          noProxy: Boolean(process.env.NO_PROXY || process.env.no_proxy),
+          extraCaCert: Boolean(process.env.NODE_EXTRA_CA_CERTS),
+          sslCertFile: Boolean(process.env.SSL_CERT_FILE),
+          requestsCaBundle: Boolean(process.env.REQUESTS_CA_BUNDLE),
+          curlCaBundle: Boolean(process.env.CURL_CA_BUNDLE),
+        },
       };      fs.appendFileSync(selfCheck, JSON.stringify(record) + "\n", "utf8");
     } catch {
       /* 留档失败不影响评测提交 */

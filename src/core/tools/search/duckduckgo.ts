@@ -2,6 +2,7 @@ import fetch from "node-fetch";
 import { URL } from "url";
 import { SearchBackend, SearchResultItem } from "./types";
 import { cleanText, decodeEntities } from "./html-util";
+import { proxyAgentForUrl } from "../../proxy";
 
 const UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
@@ -29,6 +30,7 @@ export const duckduckgoBackend: SearchBackend = {
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
       },
       body: "q=" + encodeURIComponent(query) + "&kl=cn-zh",
+      agent: proxyAgentForUrl("https://html.duckduckgo.com/html/"),
       timeout: 8000,
     });
 

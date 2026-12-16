@@ -1,5 +1,6 @@
 import fetch from "node-fetch";
 import { SearchBackend, SearchResultItem, SearchOptions } from "./types";
+import { proxyAgentForUrl } from "../../proxy";
 
 /** 智谱搜索结果条目 */
 interface ZhipuItem {
@@ -60,6 +61,7 @@ export const zhipuBackend: SearchBackend = {
         count: count,
         search_recency_filter: mapRecency(options && options.days),
       }),
+      agent: proxyAgentForUrl("https://open.bigmodel.cn/api/paas/v4/web_search"),
       timeout: 15000,
     });
 
