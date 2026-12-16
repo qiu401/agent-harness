@@ -39,7 +39,7 @@ export function listBackends(): SearchBackend[] {
 
 /** 按 SEARCH_BACKENDS 过滤出当前启用且可用的后端，保持配置顺序并去重 */
 export function getEnabledBackends(): SearchBackend[] {
-  const raw = (process.env.SEARCH_BACKENDS || "tavily,bing")
+  const raw = (process.env.SEARCH_BACKENDS || "bing")
     .split(",")
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);

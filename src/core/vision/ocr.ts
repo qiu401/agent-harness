@@ -2,6 +2,7 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import { execFile } from "child_process";
+import { proxyAgentForUrl } from "../proxy";
 
 /**
  * 图片文字识别（OCR）。
@@ -69,6 +70,7 @@ export async function ocrImageUrl(url: string): Promise<string> {
         "User-Agent":
           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
       },
+      agent: proxyAgentForUrl(url),
       timeout: 30000,
     } as any);
     if (!res.ok) return "";
