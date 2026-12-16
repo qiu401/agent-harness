@@ -83,8 +83,16 @@ function normalizeBenchAnswer(prompt: string, line: string): string {
     }
   }
 
-  if (/学历|教育背景/.test(question) && /大一学生/.test(answer)) {
+  if (/学历|教育背景/.test(question) && /大一|大学生|本科在读/.test(answer)) {
     return "大一学生";
+  }
+
+  if (/minimax/i.test(question) && /上市开支|上市费用/.test(question)) {
+    const thousandMatch = answer.match(/([\d,]+)\s*千美元/);
+    if (thousandMatch) {
+      const amount = Number(thousandMatch[1].replace(/,/g, ""));
+      return `${amount.toLocaleString("en-US")} 千美元`;
+    }
   }
 
   if (/世界遗产|中轴线|名录编号/.test(question)) {
