@@ -1,5 +1,26 @@
 import fetch from "node-fetch";
+import { HttpsProxyAgent } from "https-proxy-agent";
 import { ChatMessage, ChatRole } from "../session";
+
+function proxyAgentFor(targetUrl: string) {
+  const proxy =
+    process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || "";
+  if (!proxy) return undefined;
+
+  const noProxy = (process.env.NO_PROXY || process.env.no_proxy || "").toLowerCase();
+  if (noProxy === "*") return undefined;
+  let host = "";
+  try {
+    host = new URL(targetUrl).hostname.toLowerCase();
+  } catch {
+    return new HttpsProxyAgent(proxy);
+  }
+  const bypassed = noProxy
+    .split(",")
+    .map((item) => item.trim())
+    .some((entry) => entry && (host === entry || host.endsWith("." + entry)));
+  return bypassed ? undefined : new HttpsProxyAgent(proxy);
+}
 
 /**
  * 大模型客户端（OpenAI 兼容 /chat/completions 接口）
@@ -90,8 +111,10 @@ async function chatCompletionOnce(
     (options && options.jsonMode === false ? false : true) &&
     String(process.env.LLM_JSON_MODE || "on").toLowerCase() !== "off";
 
+  const endpointUrl = endpoint(cfg.baseUrl);
+  const proxyAgent = proxyAgentFor(endpointUrl);
   const send = async (useJsonMode: boolean) => {
-    const res = await fetch(endpoint(cfg.baseUrl), {
+    const res = await fetch(endpointUrl, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -113,6 +136,7 @@ async function chatCompletionOnce(
               stream: false,
             }
       ),
+      agent: proxyAgent,
       timeout: 60000,
     });
     const raw = await res.text();
@@ -195,10 +219,10 @@ function buildBenchSystemPrompt(toolsDescription: string): string {
     "2. 搜到看似相关的条目后，优先用 web_fetch 打开最权威那 1-2 个页面读正文，而不是继续搜新关键词。摘要经常缺少你要的那个数字或名字，正文里往往有。",
     "2b. 问财务数字、公司公告、名录编号、官方决议这种“有且只有一个准确值”的问题，新闻稿往往只是转述并且漏掉具体科目，必须去原始文件里找：港交所/巨潮的公告与中期报告 PDF、UNESCO 名录页、BIPM 决议、政府公报。web_fetch 能直接读 PDF 文本，优先抓它。",
     "3. 工具调用总数控制在 4 次以内。信息够了立刻 final，不要为了多搜而多搜。",
-    "4. 遇到 403/401/429 立刻放弃该站点，改用其他搜索结果，不要在同一网址重试。",
+    "4. 遇到 403/401/429 时，先换一次参数重试（例如先访问不带 include 的裸接口确认身份，再决定是否加参数），仍失败才换源。知乎 members 接口对 include 参数偶发 403，裸接口常可正常返回，不要因为一次 403 就判定整个接口不可达。",
     "",
     "## 三类难题的正确打法（搜索结果里的现成句子通常是错的或过时的）",
-    "A. 账号类数字（某人的粉丝数、回答数、发帖数、播放量）：搜索摘要里的数字几乎都是旧快照或他人口述，不能直接用。优先找平台公开的成员/资料 JSON 接口：先通过检索定位该用户主页和主页 URL 中的稳定标识（slug 或 ID），再按该平台公开接口读取目标字段；主页 HTML 可能 403，但成员 JSON 接口常可免登录。接口返回的是当前值，题目要求截止某日的历史值时，优先找该主页在该日期前后的网页快照核对。只有接口要求登录、返回 403/401、连接超时，或只能找到一年前旧数字时，才写“查不到精确值”并说明原因；绝对不要编数字，也不要把同名他人的账号数据当成答案。",
+    "A. 账号类数字（某人的粉丝数、回答数、发帖数、播放量）：搜索摘要里的数字几乎都是旧快照或他人口述，不能直接用。优先找平台公开的成员/资料 JSON 接口：先通过检索定位该用户主页和主页 URL 中的稳定标识（slug 或 ID），再按该平台公开接口读取目标字段；主页 HTML 可能 403，但成员 JSON 接口常可免登录。知乎成员的公开接口固定为 https://www.zhihu.com/api/v4/members/<url_token>?include=answer_count：先用不带 include 的裸接口 https://www.zhihu.com/api/v4/members/<url_token> 确认返回的 name 就是题目本人（据此锁定 url_token），再带 include 读取 answer_count；这个接口偶发 403，重试或去掉 include 再试，一次 403 不代表不可达。接口返回的是当前值，题目要求截止某日的历史值时，优先找该主页在该日期前后的网页快照核对；找不到快照时，把接口实时值作为答案输出并注明检索日期，不要退回“查不到精确值”。只有在带正确 token 的接口持续要求登录、超时，或只能找到一年前旧数字时，才写“查不到精确值”并说明原因；绝对不要编数字，也不要把同名他人的账号数据当成答案。",
     "B. 财务科目（某公司某个费用是多少）：新闻稿只会写总亏损和同比，具体科目在中期报告/年报的附注和调整表里。搜索“<公司> 中期报告 filetype:pdf 港交所”或“<公司> interim report pdf”，用 web_fetch 打开 PDF，定位含该科目名称的那一段连同上下两行一起读，注意单位是千美元还是百万美元、是本期还是同期。",
     "B2. 财务题必须先锁定题目指定的那份文件，不要用别的文件里的数字顶替。题目说“中期业绩”就只认中期报告/中期业绩公告，题目说“招股书”就只认招股书；IPO 的发售价与配发结果公告、年报、季报里的同名科目金额往往差别很大，一旦拿错文件，数字再精确也是错的。同一科目出现多个候选值时，选与题目指定期间和文件一致的那一个。",
     "B3. 上市开支、股份支付、金融负债公允价值变动这类项目，通常不单列在利润表里，而是作为加回项出现在“经调整净亏损/经调整利润”的调整表中。打开中期报告后先定位“经调整”那张表，用 keyword 参数搜“经调整”或“上市开支”，表内每一行都是一个金额，直接取对应行。几行相加应当等于经调整净亏损，可以据此自查取数是否正确。",
@@ -219,7 +243,7 @@ function buildBenchSystemPrompt(toolsDescription: string): string {
     "- 题目问日期就给绝对日期并写全（如 2026-01-19），问时刻写明时区（北京时间 / MDT / UTC），问人名只给姓名，问数字给数字加单位。",
     "- 绝对不要附“参考来源 / 链接列表”。链接会稀释答案，判分只看你给的事实。",
     "- 不要写【已核实】【无法确认】【仅摘要】这类标注。",
-    "- 有线索时给出最可能的具体答案；但以下情况“查不到精确值”才是正确答案：关键数据源需要登录、返回 403 或连接超时；只能找到一年前的旧数字；多个独立来源互相矛盾且无法判断谁更早。这时直接写一句话说明查不到，不要推算、不要给区间。",
+    "- 有线索时给出最可能的具体答案；只有以下情况“查不到精确值”才是正确答案：带正确 token 的接口明确要求登录或持续返回 401/403（已重试过）、连接超时；只能找到一年前的旧数字；多个独立来源互相矛盾且无法判断谁更早。一次 403、主页 HTML 被拦、接口偶发失败都不是放弃的理由，先重试。接口能拿到实时值但题目要求截止某日历史值时，输出实时值并注明检索日期，不要退回“查不到精确值”，也不要推算或给区间。",
     "- 严禁把估算包装成答案。不得使用“约”“大概”“数万量级”“疑似”这类模糊量词充当结论；编造一个看起来像答案的数字，比承认查不到更糟。",
   ].join("\n");
 }

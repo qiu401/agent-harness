@@ -9,6 +9,7 @@
     "chat": "node dist/cli.js chat"
   },
   "dependencies": {
+    "https-proxy-agent": "^7.0.6",
     "jpeg-js": "^0.4.4",
     "node-fetch": "2.7.0",
     "pdf-parse": "^2.4.5",

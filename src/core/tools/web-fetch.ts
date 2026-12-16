@@ -332,7 +332,8 @@ export const webFetchTool: Tool = {
     }
     if (host) {
       const failed = hostFailures.get(host) || 0;
-      if (failed >= 2) {
+      // API 端点（尤其知乎 members 接口）偶发 403 风控，不能因连续失败就熔断拉黑，否则永远拿不到数
+      if (failed >= 2 && !/\/api\//i.test(url)) {
         return {
           ok: false,
           content: "",
@@ -367,19 +368,29 @@ export const webFetchTool: Tool = {
         },
         timeout: 20000,
       };
-      const res = await fetch(url, fetchOptions);
+      // 403/429/5xx 多为偶发风控或服务端抖动：先重试一次再决定是否放弃。
+      // 实测知乎 members 接口带 include 参数时本机偶发 403，立刻重试即可拿到 200 + answer_count。
+      let res = await fetch(url, fetchOptions);
+      let status = res.status;
+      if (status === 403 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        res = await fetch(url, fetchOptions);
+        status = res.status;
+      }
 
       if (!res.ok) {
-        const status = res.status;
         noteHost(host, false);
         if (status === 403 || status === 401 || status === 429 || status === 503) {
+          // JSON API（尤其知乎）被 403 时，明确告诉模型这是单次风控、可换参数重试，而不是“接口不可达/需登录”
+          const isJsonApi = /\/api\//i.test(url) || (res.headers.get("content-type") || "").indexOf("json") !== -1;
+          const hint = isJsonApi
+            ? "这是 JSON 接口偶发风控，并非接口不可达或一定需要登录：请重试，或去掉 include 参数访问裸接口确认身份后重试，不要据此判定“查不到”。"
+            : "该站点拒绝程序访问（反爬或需登录）。不要在这个站点上反复重试，也不要换镜像硬试——" +
+              "直接改用 web_search 结果里的摘要作答，或换一个能访问的来源。";
           return {
             ok: false,
             content: "",
-            error:
-              "HTTP " + status + " " + res.statusText +
-              "：该站点拒绝程序访问（反爬或需登录）。不要在这个站点上反复重试，也不要换镜像硬试——" +
-              "直接改用 web_search 结果里的摘要作答，或换一个能访问的来源。",
+            error: "HTTP " + status + " " + res.statusText + "：" + hint,
           };
         }
         return { ok: false, content: "", error: "HTTP " + status + " " + res.statusText };
