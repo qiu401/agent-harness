@@ -97,30 +97,53 @@ async function followContinueForm(url: string, html: string, options: any, extra
  * 直连、换 UA、换 IPv4/IPv6 都不通时，经公共 CORS 代理取原始 HTML。
  */
 async function fetchViaPublicTextProxy(url: string): Promise<any | null> {
-  const proxyUrl = "https://api.allorigins.win/get?url=" + encodeURIComponent(url);
-  try {
-    const r = await fetch(proxyUrl, {
-      headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json,*/*" },
-      timeout: 25000,
-    });
-    if (!r.ok) return null;
-    const raw = await r.text();
-    let html = "";
-    try {
-      const data: any = JSON.parse(raw);
-      html = String((data && (data.contents || data.content)) || "");
-    } catch {
-      return null;
-    }
+  const makeResponse = (html: string) => {
     if (html.trim().length < 80 || /^error code: 5\d\d/i.test(html.trim())) return null;
+    if (/Press button to continue/i.test(html)) return null;
     return new FetchResponse(html, {
       status: 200,
       statusText: "OK",
       headers: { "content-type": "text/html; charset=utf-8" } as any,
     });
+  };
+  const encoded = encodeURIComponent(url);
+
+  // 1) raw 接口：直接返回原站正文，覆盖大多数静态/详情页
+  try {
+    const r = await fetch("https://api.allorigins.win/raw?url=" + encoded, {
+      headers: { "User-Agent": "Mozilla/5.0", Accept: "text/html,*/*" },
+      timeout: 15000,
+    });
+    if (r.ok) {
+      const html = await r.text();
+      const out = makeResponse(html);
+      if (out) return out;
+    }
   } catch {
-    return null;
+    /* 继续试 JSON 接口 */
   }
+
+  // 2) get 接口：返回 {"contents": html}，有些页面 raw 失败但 get 可命中缓存
+  try {
+    const r = await fetch("https://api.allorigins.win/get?url=" + encoded, {
+      headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json,*/*" },
+      timeout: 15000,
+    });
+    if (r.ok) {
+      const raw = await r.text();
+      try {
+        const data: any = JSON.parse(raw);
+        const html = String((data && (data.contents || data.content)) || "");
+        const out = makeResponse(html);
+        if (out) return out;
+      } catch {
+        /* 非 JSON 响应则放弃 */
+      }
+    }
+  } catch {
+    /* 代理不可用 */
+  }
+  return null;
 }
 
 /**
@@ -139,6 +162,12 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
     res = await attempt(options.agent ? undefined : { family: 4 });
   } catch (err) {
     if (options.agent) {
+      // 配置了代理但代理不可用时，退化为直连再试一次，避免一个坏代理让所有网页都抓不到
+      try {
+        return await attempt({ agent: undefined, headers: simpleHeaders, family: 4, ...quick });
+      } catch {
+        /* 直连也不通则走公共代理 */
+      }
       const proxied = await fetchViaPublicTextProxy(url);
       if (proxied) return proxied;
       throw err;
@@ -192,8 +221,12 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
 
     let simple = await trySimple();
     if (simple && simple.ok) return simple;
-    if (!options.agent) {
-      // 先对比直连更小的超时强制 IPv4（云服务器 IPv6 黑洞时，默认解析可能一直挂到超时）
+    if (options.agent) {
+      const direct = await trySimple({ agent: undefined, family: 4 });
+      if (direct && direct.ok) return direct;
+      if (direct) simple = direct;
+    } else {
+      // 先比直连更小的超时强制 IPv4（云服务器 IPv6 黑洞时，默认解析可能一直挂到超时）
       const ipv4 = await trySimple({ family: 4 });
       if (ipv4 && ipv4.ok) return ipv4;
       const ipv6 = await trySimple({ family: 6 });
