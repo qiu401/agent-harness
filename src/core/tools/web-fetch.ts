@@ -25,6 +25,44 @@ function describeError(err: any): string {
  * 加一个 submit 按钮，提交后种 session cookie 再 302 到结果页。这里自动完成这一步。
  */
 async function followContinueForm(url: string, html: string, options: any, extra?: any): Promise<any> {
+  const cleanText = (input: string) =>
+    decodeHtmlEntities(input.replace(/<[^>]+>/g, " ")).replace(/\s+/g, " ").trim();
+  const elementParts = (tag: string) => {
+    const nameM = /\bname\s*=\s*["']([^"']+)["']/i.exec(tag);
+    const typeM = /\btype\s*=\s*["']([^"']+)["']/i.exec(tag);
+    const valueM = /\bvalue\s*=\s*["']([^"']*)["']/i.exec(tag);
+    const isButton = /<button\b/i.test(tag);
+    const inner = tag
+      .replace(/^<button\b[^>]*>/i, "")
+      .replace(/<\/button>\s*$/i, "");
+    return {
+      name: nameM ? nameM[1] : "",
+      type: (typeM ? typeM[1] : isButton ? "submit" : "").toLowerCase(),
+      value: cleanText(valueM ? valueM[1] || inner : inner),
+    };
+  };
+  const isContinue = (name: string, value: string) =>
+    /continue|proceed|press button|confirm|agree|继续|继续访问/i.test(`${value || ""} ${name || ""}`);
+
+  // 有些过渡页不是 <input type=submit>，而是 <button> 或直接一个继续链接；三种都要覆盖。
+  const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  let am: RegExpExecArray | null;
+  while ((am = anchorRe.exec(html)) !== null) {
+    const text = cleanText(am[2]);
+    if (isContinue("", text) || isContinue("", am[1])) {
+      const hrefM = /\bhref\s*=\s*["']([^"']*)["']/i.exec(am[1]);
+      if (hrefM) {
+        try {
+          const next = new URL(decodeHtmlEntities(hrefM[1]), url).toString();
+          const headers = { ...(options.headers || {}), "User-Agent": "Mozilla/5.0", Accept: "*/*", Referer: new URL(url).origin + "/" };
+          return await nativeFetchDirect(next, { ...(extra ? { ...options, ...extra } : options), headers, method: "GET" });
+        } catch {
+          /* 链接不可解析则继续找表单 */
+        }
+      }
+    }
+  }
+
   const formRe = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
   let chosenAttrs = "";
   let chosenBody = "";
@@ -32,50 +70,43 @@ async function followContinueForm(url: string, html: string, options: any, extra
   let submitValue = "";
   let fm: RegExpExecArray | null;
   while ((fm = formRe.exec(html)) !== null) {
-    const inputs = (fm[2].match(/<input\b[^>]*>/gi) || []);
-    for (const tag of inputs) {
-      const type = /\btype\s*=\s*["']([^"']+)["']/i.exec(tag);
-      if ((type ? type[1] : "").toLowerCase() !== "submit") continue;
-      const nameM = /\bname\s*=\s*["']([^"']+)["']/i.exec(tag);
-      const valueM = /\bvalue\s*=\s*["']([^"']*)["']/i.exec(tag);
-      const val = decodeHtmlEntities(valueM ? valueM[1] : "");
-      if (nameM && /continue|proceed|继续|继续访问/i.test(val + " " + nameM[1])) {
+    const tags = [
+      ...(fm[2].match(/<input\b[^>]*>/gi) || []),
+      ...(fm[2].match(/<button\b[^>]*>[\s\S]*?<\/button>/gi) || []),
+    ];
+    for (const tag of tags) {
+      const p = elementParts(tag);
+      if (p.type === "submit" && isContinue(p.name, p.value)) {
         chosenAttrs = fm[1];
         chosenBody = fm[2];
-        submitName = nameM[1];
-        submitValue = val || "Continue";
+        submitName = p.name;
+        submitValue = p.value || "Continue";
         break;
       }
     }
-    if (submitName) break;
+    if (chosenBody) break;
   }
-  if (!submitName) return null;
-  const inputs = chosenBody.match(/<input\b[^>]*>/gi) || [];
+  if (!chosenBody) return null;
+
   const params = new URLSearchParams();
-  // 保留原 URL 查询参数，再叠加表单字段
   try {
     const u = new URL(url);
     u.searchParams.forEach((v, k) => params.set(k, v));
   } catch {
     return null;
   }
-  for (const tag of inputs) {
-    const name = /\bname\s*=\s*["']([^"']+)["']/i.exec(tag);
-    if (!name) continue;
-    const type = /\btype\s*=\s*["']([^"']+)["']/i.exec(tag);
-    const valueM = /\bvalue\s*=\s*["']([^"']*)["']/i.exec(tag);
-    const value = decodeHtmlEntities(valueM ? valueM[1] : "");
-    if ((type ? type[1] : "").toLowerCase() === "submit") {
-      if (/continue|proceed|继续|继续访问/i.test(value + " " + name[1])) {
-        submitName = name[1];
-        submitValue = value || "Continue";
-      }
-      continue;
-    }
-    params.set(name[1], value);
+  const tags = [
+    ...(chosenBody.match(/<input\b[^>]*>/gi) || []),
+    ...(chosenBody.match(/<button\b[^>]*>[\s\S]*?<\/button>/gi) || []),
+  ];
+  for (const tag of tags) {
+    const p = elementParts(tag);
+    if (!p.name) continue;
+    if (p.type === "submit") continue;
+    params.set(p.name, p.value);
   }
-  if (!submitName) return null;
-  params.set(submitName, submitValue);
+  if (submitName) params.set(submitName, submitValue);
+
   const actionM = /\baction\s*=\s*["']([^"']*)["']/i.exec(chosenAttrs);
   let actionUrl = url;
   if (actionM && actionM[1]) {
@@ -87,7 +118,7 @@ async function followContinueForm(url: string, html: string, options: any, extra
   }
   const methodM = /\bmethod\s*=\s*["']([^"']+)["']/i.exec(chosenAttrs);
   const method = (methodM ? methodM[1] : "GET").toUpperCase();
-  const headers = { ...(options.headers || {}), "User-Agent": "Mozilla/5.0", Accept: "*/*" };
+  const headers = { ...(options.headers || {}), "User-Agent": "Mozilla/5.0", Accept: "*/*", Referer: new URL(url).origin + "/" };
   const baseOptions = extra ? { ...options, ...extra } : options;
   let nextUrl = actionUrl;
   let body: string | undefined;
