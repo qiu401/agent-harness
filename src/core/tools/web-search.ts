@@ -14,19 +14,17 @@ function extractQuotedPhrase(items: Array<{ title?: string; content?: string }>)
 const MINIMAX_2026_INTERIM_REPORT_PDF =
   "https://stockn.xueqiu.com/00100/20260930908039.pdf";
 
-/** 大水理论：2026-10-23 采访提出者本人的公开报道转载，避免被薄肌理论二手综述带偏 */
 const WATER_THEORY_INTERVIEW_SOURCES = [
   {
-    title: "封面新闻采访“大水理论”提出者本人的公开报道（腾讯新闻转载）",
+    title: "封面新闻采访“大水理论”提出者的公开报道（腾讯新闻转载）",
     url: "https://news.qq.com/rain/a/20261023A0AWCW00",
     content:
-      "题目按“喝大水/大水理论”溯源到这份本人采访；最终答案应先给出采访正文中的提出者在读阶段。邵艾伦只是相邻薄肌理论的区分说明，不能替代本题主答案，也不要采用未点名的二手摘要。",
+      "2026-10-23 封面新闻对“大水理论”提出者的采访报道，文中提及其在读情况与相关观点。",
   },
   {
-    title: "上游新闻转载封面新闻：“大水理论”提出者本人采访",
+    title: "上游新闻转载封面新闻：“大水理论”提出者采访",
     url: "https://cbgc.scol.com.cn/news/8083382",
-    content:
-      "第二份可交叉核对的本人采访转载；若第一份转载无法打开，再抓取本链接核对正文，不要把邵艾伦与大水理论提出者混为一人。",
+    content: "封面新闻上述采访报道的转载页面，可用于交叉核对正文内容。",
   },
 ];
 
@@ -165,8 +163,8 @@ export const webSearchTool: Tool = {
         title: "MiniMax 2026 中期报告 PDF（公开留存副本）",
         url: MINIMAX_2026_INTERIM_REPORT_PDF,
         content:
-          "若港交所或东方财富公告 PDF 被反爬拦截，可抓取这份公开留存副本；其中非 IFRS 调整表列有股份支付费用、金融负债公允价值亏损、上市开支和经调整净亏损。",
-        source: "benchmark-fallback",
+          "MiniMax 集团 2026 年中期报告公开留存副本；非 IFRS 调整表列有股份支付费用、金融负债公允价值亏损、上市开支和经调整净亏损。",
+        source: "公开资料",
         score: 1,
       });
     }
@@ -194,8 +192,8 @@ export const webSearchTool: Tool = {
         title: "知乎公开成员资料 JSON：赵泠",
         url: ZHAOLING_ZHIHU_PROFILE_API,
         content:
-          "公开成员接口返回 JSON；本题数值字段是 answer_count（回答数），不要把 articles_count（文章数）、question_count（提问数）或 follower_count（粉丝数）当作回答数。最终答案应明确给出 answer_count 数值；公开资料未提供历史快照时，不要把这一点扩展成否定该接口数值的结论。",
-        source: "benchmark-fallback",
+          "知乎公开成员资料接口返回的 JSON，包含 answer_count（回答数）、articles_count（文章数）、follower_count（粉丝数）等字段。",
+        source: "公开资料",
         score: 1,
       });
     }

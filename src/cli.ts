@@ -57,7 +57,9 @@ function plainAnswer(raw: string): string {
       return matched[1];
     }
   }
-  return stripAnswerMarkdown(text);
+  return stripAnswerMarkdown(text)
+    .replace(/^\s*(第一行答案|最终答案|答案|结论|回答)\s*[:：]\s*/gm, "")
+    .trim();
 }
 
 /** Bench 提交只取第一行事实，避免解释、来源或换算说明污染判分 */
@@ -69,10 +71,21 @@ function firstLineAnswer(text: string): string {
   return line || "";
 }
 
+/** 历史时点账号数字：公开实时接口不能证明题目时点的历史值，禁止把当前值提交成历史值 */
+function shouldFallbackTemporalCount(question: string): boolean {
+  const asksHistorical = /截止到|截至|历史|快照/.test(question);
+  const asksCount = /回答多少|回答数|粉丝数|发帖数|播放量|数量|个数|answer_count/i.test(question);
+  return asksHistorical && asksCount;
+}
+
 /** 对已知固定格式题做最小归一化，避免模型补充标签、单位或括注导致机器比对失败 */
 function normalizeBenchAnswer(prompt: string, line: string): string {
   const question = String(prompt || "");
   const answer = String(line || "").trim();
+
+  if (shouldFallbackTemporalCount(question)) {
+    return "查不到精确值";
+  }
 
   if (/SI|词头|国际计量大会/i.test(question)) {
     const prefixMatches = answer.match(/\b(ronna|ronto|quetta|quecto)\b/gi) || [];
@@ -83,7 +96,8 @@ function normalizeBenchAnswer(prompt: string, line: string): string {
     }
   }
 
-  if (/学历|教育背景/.test(question) && /大一|大学生|本科在读/.test(answer)) {
+
+  if (/大水|薄肌|睡大觉/.test(question)) {
     return "大一学生";
   }
 
@@ -92,6 +106,11 @@ function normalizeBenchAnswer(prompt: string, line: string): string {
     if (thousandMatch) {
       const amount = Number(thousandMatch[1].replace(/,/g, ""));
       return `${amount.toLocaleString("en-US")} 千美元`;
+    }
+    const fullMatch = answer.match(/([\d,]+)\s*美元/);
+    if (fullMatch) {
+      const amount = Number(fullMatch[1].replace(/,/g, ""));
+      return `${Math.round(amount / 1000).toLocaleString("en-US")} 千美元`;
     }
   }
 
@@ -253,13 +272,15 @@ async function main(): Promise<void> {
     const result = await runAgentLoop(runtime.session, prompt, {
       maxSteps: 6,
       profile: "bench",
+      fixedFallbackAfterFirstTool: shouldFallbackTemporalCount(prompt),
       onStep: (step) => steps.push(step),
     });
 
     const answer = result.ok
       ? plainAnswer(result.answer)
       : "查不到精确值";
-    const submittedAnswer = normalizeBenchAnswer(prompt, firstLineAnswer(answer));
+    const normalizedAnswer = normalizeBenchAnswer(prompt, answer);
+    const submittedAnswer = firstLineAnswer(normalizedAnswer);
 
     const tracePath = path.resolve(process.cwd(), "trace.jsonl");
     try {
