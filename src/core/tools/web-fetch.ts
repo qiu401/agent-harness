@@ -470,6 +470,104 @@ function detectMaxPage(html: string): number {
   return max;
 }
 
+/** 从列表页 HTML 中提取栏目标题（<title>） */
+function extractColumnTitle(html: string): string {
+  const m = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  return m ? cleanInlineText(m[1]) : "";
+}
+
+/**
+ * 站点改版后同名栏目常有多个入口（新版入口只保留近期记录，旧归档在另一个列表页）。
+ * 给定当前栏目页，在站点首页/频道首页里寻找名称相同的其他列表页入口。
+ */
+async function discoverSameNameColumns(baseUrl: string, title: string): Promise<string[]> {
+  if (!title) return [];
+  let origin = "";
+  let siteRoot = "";
+  try {
+    const u = new URL(baseUrl);
+    origin = u.origin;
+    const seg = u.pathname.split("/").filter(Boolean)[0];
+    siteRoot = origin + "/" + (seg ? seg + "/" : "");
+  } catch {
+    return [];
+  }
+  const ua =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+  const homeUrls = [siteRoot, origin + "/"].filter((v, i, arr) => v && arr.indexOf(v) === i);
+  const found: string[] = [];
+  const seen = new Set<string>([baseUrl.replace(/\/$/, "")]);
+  const listCandidates: string[] = [];
+  const priorityCandidates: string[] = [];
+  const candidateSeen = new Set<string>(seen);
+  for (const home of homeUrls) {
+    try {
+      const res = await fetch(home, {
+        headers: { "User-Agent": ua, Accept: "text/html,application/xhtml+xml,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
+        agent: proxyAgentForUrl(home),
+        timeout: 15000,
+      } as any);
+      if (!res.ok) continue;
+      const html = await res.text();
+      const anchorRe = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>/gi;
+      let m: RegExpExecArray | null;
+      while ((m = anchorRe.exec(html)) !== null) {
+        const link = normalizeUrl(decodeEntities(m[1]), home);
+        if (!link) continue;
+        let pathname = "";
+        try {
+          pathname = new URL(link).pathname;
+        } catch {
+          continue;
+        }
+        // 只接受列表页入口，排除具体文章页
+        if (!/(\/list\d*\.(htm|html|psp)|\/index\.(htm|html)|\/)$/i.test(pathname)) continue;
+        const key = link.replace(/\/$/, "");
+        if (candidateSeen.has(key)) continue;
+        candidateSeen.add(key);
+        if (/more-link|class\s*=\s*["'][^"']*more/i.test(m[0])) priorityCandidates.push(link);
+        else listCandidates.push(link);
+        if (listCandidates.length + priorityCandidates.length >= 260) break;
+      }
+    } catch {
+      /* 首页不可达则跳过 */
+    }
+    if (listCandidates.length + priorityCandidates.length >= 260) break;
+  }
+  // “更多/查看更多”这类入口通常就是栏目列表页，优先探测
+  const orderedCandidates = priorityCandidates.concat(listCandidates);
+  listCandidates.length = 0;
+  listCandidates.push(...orderedCandidates);
+
+  // 逐个探测站内列表页的 <title>，找出与当前栏目同名的其他入口
+  for (let i = 0; i < listCandidates.length && found.length < 5; i += 6) {
+    const batch = listCandidates.slice(i, i + 6);
+    const results = await Promise.all(
+      batch.map(async (link) => {
+        try {
+          const res = await fetch(link, {
+            headers: { "User-Agent": ua, Accept: "text/html,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
+            agent: proxyAgentForUrl(link),
+            timeout: 8000,
+          } as any);
+          if (!res.ok) return "";
+          const pageTitle = extractColumnTitle(await res.text());
+          return pageTitle && (pageTitle.indexOf(title) >= 0 || title.indexOf(pageTitle.split(/[-_|–—\s]+/)[0]) >= 0) ? link : "";
+        } catch {
+          return "";
+        }
+      })
+    );
+    for (const hit of results) {
+      if (hit && !seen.has(hit.replace(/\/$/, ""))) {
+        seen.add(hit.replace(/\/$/, ""));
+        found.push(hit);
+      }
+    }
+  }
+  return found;
+}
+
 /**
  * 通用分页列表抓取：给定列表页和日期区间，自动探测分页规律、二分定位日期所在页，
  * 再并发抓取区间内的页面并统计/列出该日期范围内的条目。
@@ -478,8 +576,9 @@ async function crawlListByDateRange(
   baseUrl: string,
   start: string,
   end: string,
-  keywordRaw: string
-): Promise<{ content: string } | null> {
+  keywordRaw: string,
+  allowDiscover = true
+): Promise<{ content: string; count: number } | null> {
   const ua =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
   const cache = new Map<number, { html: string; entries: ListEntry[] }>();
@@ -615,11 +714,61 @@ async function crawlListByDateRange(
       "\n" +
       lines.join("\n") +
       (shown.length > 80 ? "\n...(其余 " + (shown.length - 80) + " 条已略)" : "");
-    return { content };
+    return { content, count: inRange.length };
   }
 
-  // 页面可能不是倒序或分页模式不同：范围筛查没命中时返回空，让调用方走普通单页抓取
-  return null;
+  const coverageDates = allEntries.map((e) => e.date).sort();
+  const earliest = coverageDates[0] || "";
+  const latest = coverageDates[coverageDates.length - 1] || "";
+
+  // 区间内 0 条：可能是站点改版后同名栏目有多个入口（当前入口只保留近期记录）。
+  // 自动到站点首页找同名栏目入口并重试，避免把“归档缺失”误判成“当时没发布”。
+  if (allowDiscover) {
+    const title = extractColumnTitle(first.html).split(/[-_|–—\s]+/)[0] || "";
+    const candidates = await discoverSameNameColumns(baseUrl, title);
+    for (const cand of candidates) {
+      try {
+        const alt = await crawlListByDateRange(cand, start, end, keywordRaw, false);
+        if (alt && alt.count > 0) {
+          return {
+            content:
+              "【同名栏目归档自动发现】当前入口 " +
+              baseUrl +
+              " 在区间内无记录（该入口现有条目日期跨度 " +
+              earliest +
+              " ~ " +
+              latest +
+              "，可能只是新版/近期入口）。已在站内找到同名栏目 " +
+              cand +
+              " 并完成统计：\n" +
+              alt.content,
+            count: alt.count,
+          };
+        }
+      } catch {
+        /* 单个候选失败不影响其他候选 */
+      }
+    }
+  }
+
+  const content =
+    "【列表页日期范围抓取】" +
+    baseUrl +
+    "\n日期区间：" +
+    start +
+    " ~ " +
+    end +
+    "；共 " +
+    maxPage +
+    " 页；该入口现有 " +
+    allEntries.length +
+    " 条，日期跨度 " +
+    earliest +
+    " ~ " +
+    latest +
+    "；该区间内共 0 条" +
+    "\n注意：0 条不代表当时没有发布。若指定区间早于该入口最早日期、或该入口总条数很少（可能只是新版入口/未收录历史归档），请先通过 web_search 用 site:域名 + 栏目名 + 年份，或从学院首页查找同名栏目的历史归档入口，交叉核对后再下结论。";
+  return { content, count: 0 };
 }
 
 export const webFetchTool: Tool = {
