@@ -477,6 +477,66 @@ function extractColumnTitle(html: string): string {
 }
 
 /**
+ * 首页/频道页上常有很多栏目列表入口（“更多”按钮等），普通链接提取容易漏掉。
+ * 这里把这些列表页入口挑出来并探测其真实标题，方便模型直接拿到“栏目名 → list URL”。
+ */
+async function extractColumnListPages(html: string, baseUrl: string): Promise<Array<{ title: string; url: string }>> {
+  const priority: string[] = [];
+  const normal: string[] = [];
+  const seen = new Set<string>();
+  const anchorRe = /<a\b([^>]*)>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = anchorRe.exec(html)) !== null) {
+    const attrs = m[1];
+    const hm = /\bhref\s*=\s*["']([^"']+)["']/i.exec(attrs);
+    if (!hm) continue;
+    const link = normalizeUrl(decodeEntities(hm[1]), baseUrl);
+    if (!link) continue;
+    let pathname = "";
+    try {
+      pathname = new URL(link).pathname;
+    } catch {
+      continue;
+    }
+    if (!/(\/list\d*\.(htm|html|psp)|\/index\.(htm|html)|\/)$/i.test(pathname)) continue;
+    const key = link.replace(/\/$/, "");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (/more-link|class\s*=\s*["'][^"']*more/i.test(attrs)) priority.push(link);
+    else normal.push(link);
+    if (priority.length + normal.length >= 260) break;
+  }
+  const candidates = priority.concat(normal).slice(0, 24);
+  if (candidates.length < 3) return [];
+  const ua =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+  const pages: Array<{ title: string; url: string }> = [];
+  for (let i = 0; i < candidates.length; i += 4) {
+    const batch = candidates.slice(i, i + 4);
+    const results = await Promise.all(
+      batch.map(async (link) => {
+        try {
+          const res = await fetch(link, {
+            headers: { "User-Agent": ua, Accept: "text/html,*/*;q=0.8", "Accept-Language": "zh-CN,zh;q=0.9" },
+            agent: proxyAgentForUrl(link),
+            timeout: 12000,
+          } as any);
+          if (!res.ok) return null;
+          const title = extractColumnTitle(await res.text());
+          return title ? { title, url: link } : null;
+        } catch {
+          return null;
+        }
+      })
+    );
+    for (const r of results) {
+      if (r && !pages.some((p) => p.url === r.url)) pages.push(r);
+    }
+  }
+  return pages;
+}
+
+/**
  * 站点改版后同名栏目常有多个入口（新版入口只保留近期记录，旧归档在另一个列表页）。
  * 给定当前栏目页，在站点首页/频道首页里寻找名称相同的其他列表页入口。
  */
@@ -955,6 +1015,20 @@ export const webFetchTool: Tool = {
         const links = extractLinks(extractionHtml, url, 20);
         const images = extractImages(extractionHtml, url, 10);
         extracted = formatExtracted(links, images);
+        // 首页/频道首页：额外探测栏目列表页入口及标题（如“本科生通知” -> /cs/22291/list.htm）
+        try {
+          const pathname = new URL(url).pathname;
+          if (/(\/|index\.(htm|html))$/i.test(pathname)) {
+            const columnPages = await extractColumnListPages(extractionHtml, url);
+            if (columnPages.length > 0) {
+              extracted +=
+                "\n\n栏目列表页入口（自动探测标题；统计某栏目某时间段条数时可直接对此 URL 用 date_range）：\n" +
+                columnPages.map((p) => "- " + p.title + "：" + p.url).join("\n");
+            }
+          }
+        } catch {
+          /* 栏目探测失败不影响正文抓取 */
+        }
       }
 
       // 截断策略：有 keyword 时围绕关键词取窗口，无 keyword 时取开头。
