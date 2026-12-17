@@ -2,6 +2,7 @@ import fetch from "node-fetch";
 import { Tool, ToolResult } from "./types";
 import { extractPdfText } from "../pdf/extract";
 import { proxyAgentForUrl } from "../proxy";
+import { decodeEntities } from "./search/html-util";
 
 /** HTML 转纯文本：去掉脚本、样式、标签，压缩空白 */
 /**
@@ -391,6 +392,236 @@ async function fetchViaFallback(
   return null;
 }
 
+/** 列表页中的一条记录 */
+interface ListEntry {
+  date: string; // YYYY-MM-DD
+  title: string;
+  url: string;
+}
+
+/** 从列表页 HTML 中提取“日期 + 标题 + 链接”条目（适配常见的 li / tr 列表结构） */
+function extractListEntries(html: string, baseUrl: string): ListEntry[] {
+  const entries: ListEntry[] = [];
+  const seen = new Set<string>();
+  const blockRe = /<(?:li|tr)\b[^>]*>([\s\S]*?)<\/(?:li|tr)>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = blockRe.exec(html)) !== null) {
+    const block = m[1];
+    const dm = /(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})/.exec(block);
+    if (!dm) continue;
+    const anchor = /<a\b[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i.exec(block);
+    if (!anchor) continue;
+    const href = decodeEntities(anchor[1]);
+    const link = normalizeUrl(href, baseUrl);
+    if (!link) continue;
+    const attrTitle = /<a\b[^>]*\btitle\s*=\s*["']([^"']+)["']/i.exec(block);
+    const title = cleanInlineText(anchor[2]) || (attrTitle ? decodeEntities(attrTitle[1]) : "");
+    if (!title) continue;
+    const date =
+      dm[1] + "-" + (dm[2].length === 1 ? "0" + dm[2] : dm[2]) + "-" + (dm[3].length === 1 ? "0" + dm[3] : dm[3]);
+    const key = date + "|" + link;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push({ date, title, url: link });
+  }
+  return entries;
+}
+
+/** 解析 date_range 参数：支持 2024-08-01~2024-09-30 / 2024-08-01,2024-09-30 / 2024-08-01 至 2024-09-30 */
+function parseDateRange(raw: string): { start: string; end: string } | null {
+  const re = /(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})/g;
+  const found: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    found.push(m[1] + "-" + (m[2].length === 1 ? "0" + m[2] : m[2]) + "-" + (m[3].length === 1 ? "0" + m[3] : m[3]));
+    if (found.length >= 2) break;
+  }
+  if (found.length < 2) return null;
+  return found[0] <= found[1] ? { start: found[0], end: found[1] } : { start: found[1], end: found[0] };
+}
+
+/** 根据列表页 URL 推导第 pageNo 页地址（支持 list.htm→listN.htm、?page=N） */
+function buildPageUrl(baseUrl: string, pageNo: number): string {
+  if (pageNo <= 1) return baseUrl;
+  if (/list\d*\.htm/i.test(baseUrl)) {
+    return baseUrl.replace(/list\d*\.htm/i, "list" + pageNo + ".htm");
+  }
+  if (/[?&]page=\d+/i.test(baseUrl)) {
+    return baseUrl.replace(/([?&]page=)\d+/i, "$1" + pageNo);
+  }
+  if (/\/$/.test(baseUrl)) return baseUrl + "list" + pageNo + ".htm";
+  return "";
+}
+
+/** 从列表页 HTML 中探测最大页码（listN.htm 或 “共 N 页”） */
+function detectMaxPage(html: string): number {
+  let max = 1;
+  let m: RegExpExecArray | null;
+  const listRe = /list(\d+)\.htm/gi;
+  while ((m = listRe.exec(html)) !== null) {
+    const n = Number(m[1]);
+    if (isFinite(n) && n > max) max = n;
+  }
+  const pageText = /共\s*(\d+)\s*页/.exec(html) || /(\d+)\s*条\s*\/\s*共\s*(\d+)\s*页/.exec(html);
+  if (pageText) {
+    const n = Number(pageText[pageText.length - 1]);
+    if (isFinite(n) && n > max) max = n;
+  }
+  return max;
+}
+
+/**
+ * 通用分页列表抓取：给定列表页和日期区间，自动探测分页规律、二分定位日期所在页，
+ * 再并发抓取区间内的页面并统计/列出该日期范围内的条目。
+ */
+async function crawlListByDateRange(
+  baseUrl: string,
+  start: string,
+  end: string,
+  keywordRaw: string
+): Promise<{ content: string } | null> {
+  const ua =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+  const cache = new Map<number, { html: string; entries: ListEntry[] }>();
+
+  const loadPage = async (pageNo: number): Promise<{ html: string; entries: ListEntry[] } | null> => {
+    if (cache.has(pageNo)) return cache.get(pageNo)!;
+    const pageUrl = buildPageUrl(baseUrl, pageNo);
+    if (!pageUrl) return null;
+    try {
+      const res = await fetch(pageUrl, {
+        headers: {
+          "User-Agent": ua,
+          Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+          "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        },
+        agent: proxyAgentForUrl(pageUrl),
+        timeout: 15000,
+      } as any);
+      if (!res.ok) return null;
+      const html = await res.text();
+      const entries = extractListEntries(html, pageUrl);
+      const page = { html, entries };
+      cache.set(pageNo, page);
+      return page;
+    } catch {
+      return null;
+    }
+  };
+
+  const first = await loadPage(1);
+  if (!first || first.entries.length === 0) return null;
+
+  const maxPage = Math.max(1, detectMaxPage(first.html));
+  const pageMinDate = (page: { entries: ListEntry[] }): string => {
+    const dates = page.entries.map((e) => e.date).sort();
+    return dates[0] || "";
+  };
+  const pageMaxDate = (page: { entries: ListEntry[] }): string => {
+    const dates = page.entries.map((e) => e.date).sort();
+    return dates[dates.length - 1] || "";
+  };
+
+  // 列表按时间倒序：二分寻找“最旧日期 <= end”的首个页，以及“最旧日期 < start”的首个页
+  let lo = 1;
+  let hi = maxPage;
+  let firstPage = maxPage;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const pg = await loadPage(mid);
+    if (!pg || pg.entries.length === 0) {
+      hi = mid - 1;
+      continue;
+    }
+    if (pageMinDate(pg) <= end) {
+      firstPage = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+
+  lo = firstPage;
+  hi = maxPage;
+  let lastPage = maxPage;
+  let foundBelow = false;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const pg = await loadPage(mid);
+    if (!pg || pg.entries.length === 0) {
+      hi = mid - 1;
+      continue;
+    }
+    if (pageMinDate(pg) < start) {
+      lastPage = mid;
+      foundBelow = true;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  if (!foundBelow) lastPage = maxPage;
+
+  const pagesToFetch: number[] = [];
+  for (let p = firstPage; p <= Math.min(lastPage, firstPage + 60); p++) pagesToFetch.push(p);
+
+  const allEntries: ListEntry[] = [];
+  const seen = new Set<string>();
+  const batchSize = 5;
+  for (let i = 0; i < pagesToFetch.length; i += batchSize) {
+    const batch = pagesToFetch.slice(i, i + batchSize);
+    const pages = await Promise.all(batch.map((p) => loadPage(p)));
+    for (const pg of pages) {
+      if (!pg) continue;
+      for (const e of pg.entries) {
+        const key = e.date + "|" + e.url;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        allEntries.push(e);
+      }
+    }
+  }
+
+  const inRange = allEntries
+    .filter((e) => e.date >= start && e.date <= end)
+    .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0));
+
+  if (inRange.length > 0) {
+    const kw = keywordRaw
+      .split(/\s+/)
+      .filter((k) => k.length >= 2)
+      .map((k) => k.toLowerCase());
+    const matched = kw.length > 0 ? inRange.filter((e) => kw.some((k) => (e.title + e.url).toLowerCase().indexOf(k) >= 0)) : [];
+    const shown = matched.length > 0 ? matched : inRange;
+    const lines = shown.slice(0, 80).map((e, i) => i + 1 + ". " + e.date + " " + e.title + "  " + e.url);
+    const kwNote = matched.length > 0 ? "（其中标题含关键词「" + keywordRaw + "」的 " + matched.length + " 条）" : "";
+    const content =
+      "【列表页日期范围抓取】" +
+      baseUrl +
+      "\n日期区间：" +
+      start +
+      " ~ " +
+      end +
+      "；共 " +
+      maxPage +
+      " 页；已定位并抓取第 " +
+      firstPage +
+      " - " +
+      Math.min(lastPage, firstPage + 60) +
+      " 页；该区间内共 " +
+      inRange.length +
+      " 条" +
+      kwNote +
+      "\n" +
+      lines.join("\n") +
+      (shown.length > 80 ? "\n...(其余 " + (shown.length - 80) + " 条已略)" : "");
+    return { content };
+  }
+
+  // 页面可能不是倒序或分页模式不同：范围筛查没命中时返回空，让调用方走普通单页抓取
+  return null;
+}
+
 export const webFetchTool: Tool = {
   name: "web_fetch",
   description:
@@ -400,6 +631,9 @@ export const webFetchTool: Tool = {
     keyword:
       "可选。你要在这篇文档里找的关键词（如“营收”“日期”）。长文档（财报、公告、PDF）一定要填它，" +
       "工具会围绕该关键词截取上下文，不填则只返回开头部分，关键信息往往在很后面。多个词用空格分隔。",
+    date_range:
+      "可选。仅用于分页列表页（通知公告/新闻列表等）：传日期区间，如 2024-08-01~2024-09-30。" +
+      "工具会自动探测分页、翻页并筛选该日期区间内的条目，返回条数和条目列表（可按 keyword 进一步过滤标题）。",
   },
   async run(args: Record<string, any>): Promise<ToolResult> {
     const url: string = args.url;
@@ -441,6 +675,21 @@ export const webFetchTool: Tool = {
           "这是搜索引擎结果页（" + searchPage + "），不是正文页面，抓取没有意义。" +
           "请改用 web_search 检索，或直接抓取 web_search 返回的具体文章链接。",
       };
+    }
+
+    // 分页列表页按日期区间统计：自动探测分页、定位页面并汇总区间内条目
+    const dateRangeRaw = String(args.date_range || "").trim();
+    const range = dateRangeRaw ? parseDateRange(dateRangeRaw) : null;
+    if (range) {
+      try {
+        const crawled = await crawlListByDateRange(url, range.start, range.end, String(args.keyword || ""));
+        if (crawled) {
+          noteHost(host, true);
+          return { ok: true, content: crawled.content };
+        }
+      } catch {
+        /* 分页抓取失败时退回普通单页抓取 */
+      }
     }
 
     try {

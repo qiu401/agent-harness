@@ -349,7 +349,17 @@ async function main(): Promise<void> {
       return;
     }
 
-    const result = await tool.run({ url: url });
+    const fetchArgs: Record<string, any> = { url: url };
+    for (let i = 2; i < argv.length; i++) {
+      if (argv[i] === "--keyword" && argv[i + 1]) {
+        fetchArgs.keyword = argv[i + 1];
+        i++;
+      } else if (argv[i] === "--date-range" && argv[i + 1]) {
+        fetchArgs.date_range = argv[i + 1];
+        i++;
+      }
+    }
+    const result = await tool.run(fetchArgs);
     console.log(result.ok ? result.content : "抓取失败：" + (result.error || "未知错误"));
     if (!result.ok) process.exitCode = 1;
     return;
