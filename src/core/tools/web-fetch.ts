@@ -202,6 +202,7 @@ function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
               headers: { get: (name: string) => res.headers[String(name).toLowerCase()] ?? null },
               arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length),
               text: async () => buf.toString("utf8"),
+              rawBody: buf.toString("utf8"),
             });
           });
         }
@@ -328,6 +329,13 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
     }
     const proxied = await fetchViaPublicTextProxy(url);
     if (proxied) return proxied;
+    // node-fetch 换 UA 失败时，初始响应可能是原生直连拿到的 429/403 过渡页；
+    // 上面的 trySimple 没机会读到它的 HTML，这里必须再对原始响应跑一次继续表单。
+    if (!simple) {
+      const rawHtml = await res.text().catch(() => "");
+      const continued = await followContinueForm(url, rawHtml, options, {}).catch(() => null);
+      if (continued) return continued;
+    }
     if (simple) return simple;
   }
   return res;
@@ -1292,6 +1300,20 @@ export const webFetchTool: Tool = {
       // 403/429/5xx 多为偶发风控或服务端抖动：先重试一次、必要时换 IPv6 再决定是否放弃。
       const res = await fetchPageSmart(url, fetchOptions);
       const status = res.status;
+      let statusBody = "";
+      try {
+        statusBody = typeof res.rawBody === "string" ? res.rawBody : await res.text();
+      } catch {
+        /* 响应体已被消费或不可读 */
+      }
+      const statusSnippet = statusBody
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 400);
+      const snippetPart = statusSnippet ? " 响应片段：" + statusSnippet : "";
 
       if (!res.ok) {
         const ct0 = res.headers.get("content-type") || "";
@@ -1318,10 +1340,10 @@ export const webFetchTool: Tool = {
           return {
             ok: false,
             content: "",
-            error: "HTTP " + status + " " + res.statusText + "：" + hint,
+            error: "HTTP " + status + " " + res.statusText + "：" + hint + snippetPart,
           };
         }
-        return { ok: false, content: "", error: "HTTP " + status + " " + res.statusText };
+        return { ok: false, content: "", error: "HTTP " + status + " " + res.statusText + snippetPart };
       }
       noteHost(host, true);
 
