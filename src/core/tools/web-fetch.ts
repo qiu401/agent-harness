@@ -154,7 +154,7 @@ async function fetchViaPublicTextProxy(url: string): Promise<any | null> {
 async function fetchPageSmart(url: string, options: any): Promise<any> {
   const attempt = (extra?: any) => fetch(url, extra ? { ...options, ...extra } : options);
   const simpleHeaders = { ...(options.headers || {}), "User-Agent": "Mozilla/5.0", Accept: "*/*" };
-  const quick = { timeout: Math.min(Number(options.timeout) || 20000, 12000) };
+  const quick = { timeout: 30000 };
   let res: any;
   try {
     // 默认强制 IPv4：不少云主机只有 AAAA 记录却没有 IPv6 路由，默认解析会一直挂到超时。
@@ -188,7 +188,7 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
     throw err;
   }
 
-  if (res.status === 403 || res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) {
+  if (res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) {
     await new Promise((resolve) => setTimeout(resolve, 600));
     try {
       res = await attempt(options.agent ? undefined : { family: 4 });
@@ -219,19 +219,21 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
       }
     };
 
-    let simple = await trySimple();
-    if (simple && simple.ok) return simple;
+    let simple: any = null;
     if (options.agent) {
+      simple = await trySimple();
+      if (simple && simple.ok) return simple;
       const direct = await trySimple({ agent: undefined, family: 4 });
       if (direct && direct.ok) return direct;
       if (direct) simple = direct;
     } else {
-      // 先比直连更小的超时强制 IPv4（云服务器 IPv6 黑洞时，默认解析可能一直挂到超时）
+      // 强制 IPv4 + 极简 UA 优先：很多站点 WAF 拦完整 Chrome UA，且云主机常见 IPv6 黑洞
       const ipv4 = await trySimple({ family: 4 });
       if (ipv4 && ipv4.ok) return ipv4;
       const ipv6 = await trySimple({ family: 6 });
       if (ipv6 && ipv6.ok) return ipv6;
       if (ipv4) simple = ipv4;
+      else if (ipv6) simple = ipv6;
     }
     const proxied = await fetchViaPublicTextProxy(url);
     if (proxied) return proxied;
@@ -1194,7 +1196,7 @@ export const webFetchTool: Tool = {
           "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         },
         agent: proxyAgentForUrl(url),
-        timeout: 20000,
+        timeout: 30000,
       };
       // 403/429/5xx 多为偶发风控或服务端抖动：先重试一次、必要时换 IPv6 再决定是否放弃。
       const res = await fetchPageSmart(url, fetchOptions);
