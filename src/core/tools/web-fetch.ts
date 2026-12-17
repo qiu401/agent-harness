@@ -1,8 +1,156 @@
-import fetch from "node-fetch";
+import fetch, { Response as FetchResponse } from "node-fetch";
 import { Tool, ToolResult } from "./types";
 import { extractPdfText } from "../pdf/extract";
 import { proxyAgentForUrl } from "../proxy";
 import { decodeEntities } from "./search/html-util";
+
+/**
+ * 有些站点对搜索页/列表页先返回“请点击继续”的过渡页（429/403），表单里是几个 hidden 字段
+ * 加一个 submit 按钮，提交后种 session cookie 再 302 到结果页。这里自动完成这一步。
+ */
+async function followContinueForm(url: string, html: string, options: any): Promise<any> {
+  const formRe = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+  let chosenAttrs = "";
+  let chosenBody = "";
+  let submitName = "";
+  let submitValue = "";
+  let fm: RegExpExecArray | null;
+  while ((fm = formRe.exec(html)) !== null) {
+    const inputs = (fm[2].match(/<input\b[^>]*>/gi) || []);
+    for (const tag of inputs) {
+      const type = /\btype\s*=\s*["']([^"']+)["']/i.exec(tag);
+      if ((type ? type[1] : "").toLowerCase() !== "submit") continue;
+      const nameM = /\bname\s*=\s*["']([^"']+)["']/i.exec(tag);
+      const valueM = /\bvalue\s*=\s*["']([^"']*)["']/i.exec(tag);
+      const val = decodeHtmlEntities(valueM ? valueM[1] : "");
+      if (nameM && /continue|proceed|继续|继续访问/i.test(val + " " + nameM[1])) {
+        chosenAttrs = fm[1];
+        chosenBody = fm[2];
+        submitName = nameM[1];
+        submitValue = val || "Continue";
+        break;
+      }
+    }
+    if (submitName) break;
+  }
+  if (!submitName) return null;
+  const inputs = chosenBody.match(/<input\b[^>]*>/gi) || [];
+  const params = new URLSearchParams();
+  // 保留原 URL 查询参数，再叠加表单字段
+  try {
+    const u = new URL(url);
+    u.searchParams.forEach((v, k) => params.set(k, v));
+  } catch {
+    return null;
+  }
+  for (const tag of inputs) {
+    const name = /\bname\s*=\s*["']([^"']+)["']/i.exec(tag);
+    if (!name) continue;
+    const type = /\btype\s*=\s*["']([^"']+)["']/i.exec(tag);
+    const valueM = /\bvalue\s*=\s*["']([^"']*)["']/i.exec(tag);
+    const value = decodeHtmlEntities(valueM ? valueM[1] : "");
+    if ((type ? type[1] : "").toLowerCase() === "submit") {
+      if (/continue|proceed|继续|继续访问/i.test(value + " " + name[1])) {
+        submitName = name[1];
+        submitValue = value || "Continue";
+      }
+      continue;
+    }
+    params.set(name[1], value);
+  }
+  if (!submitName) return null;
+  params.set(submitName, submitValue);
+  const actionM = /\baction\s*=\s*["']([^"']*)["']/i.exec(chosenAttrs);
+  let actionUrl = url;
+  if (actionM && actionM[1]) {
+    try {
+      actionUrl = new URL(decodeHtmlEntities(actionM[1]), url).toString();
+    } catch {
+      actionUrl = url;
+    }
+  }
+  const sep = actionUrl.indexOf("?") >= 0 ? "&" : "?";
+  const nextUrl = actionUrl + sep + params.toString();
+  const headers = { ...(options.headers || {}), "User-Agent": "Mozilla/5.0", Accept: "*/*" };
+  let r = await fetch(nextUrl, { ...options, headers, redirect: "manual" });
+  if (r.status >= 300 && r.status < 400) {
+    const loc = r.headers.get("location");
+    if (!loc) return null;
+    let nextLoc = loc;
+    try {
+      nextLoc = new URL(loc, nextUrl).toString();
+    } catch {
+      return null;
+    }
+    const rawCookies: string[] = (typeof (r.headers as any).raw === "function" && (r.headers as any).raw()["set-cookie"]) || [];
+    const cookie = rawCookies.map((c) => c.split(";")[0]).join("; ");
+    const followHeaders: any = { ...headers, Referer: nextUrl };
+    if (cookie) followHeaders.Cookie = cookie;
+    r = await fetch(nextLoc, { ...options, headers: followHeaders });
+  }
+  return r.ok ? r : null;
+}
+
+/**
+ * 带网络层兜底的抓取：同一域名在 IPv4 上被 403/超时时，自动改用 IPv6 重试
+ * （部分站点只屏蔽 IPv4 的机房 IP 段，或本机 IPv4 路由不可达而 IPv6 正常）。
+ */
+async function fetchPageSmart(url: string, options: any): Promise<any> {
+  const attempt = (extra?: any) => fetch(url, extra ? { ...options, ...extra } : options);
+  try {
+    let res = await attempt();
+    if (res.status === 403 || res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) {
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      res = await attempt();
+    }
+    if (!res.ok && (res.status === 403 || res.status === 451 || res.status === 503)) {
+      // 不少站点的 WAF 会专门拦截伪装成完整 Chrome 的机房请求，换极简 UA 反而能过；
+      // 若本机 IPv4 被整段拒绝，再叠加 IPv6 试一次。
+      const headers = options.headers || {};
+      const simpleHeaders = { ...headers, "User-Agent": "Mozilla/5.0", Accept: "*/*" };
+      try {
+        let simple = await attempt({ headers: simpleHeaders });
+        if (simple.ok) return simple;
+        if (simple.status === 429 || simple.status === 403) {
+          const html = await simple.text();
+          const continued = await followContinueForm(url, html, options).catch(() => null);
+          if (continued) return continued;
+          simple = new FetchResponse(html, {
+            status: simple.status,
+            statusText: simple.statusText,
+            headers: simple.headers as any,
+          });
+        }
+        // 继续换 IPv6 尝试
+        if (!options.agent) {
+          try {
+            const ipv6 = await attempt({ headers: simpleHeaders, family: 6 });
+            if (ipv6.ok) return ipv6;
+          } catch {
+            /* IPv6 不可用 */
+          }
+        }
+        return simple;
+      } catch {
+        /* 换 UA 仍失败则落回原响应 */
+      }
+      if (!options.agent) {
+        try {
+          const ipv6 = await attempt({ headers: simpleHeaders, family: 6 });
+          if (ipv6.ok) return ipv6;
+        } catch {
+          /* IPv6 不可用则保持原响应 */
+        }
+      }
+    }
+    return res;
+  } catch (err) {
+    if (options.agent) throw err;
+    // 直连时连接失败/超时，再试 IPv6（同时换极简 UA）
+    const headers = options.headers || {};
+    return await attempt({ headers: { ...headers, "User-Agent": "Mozilla/5.0", Accept: "*/*" }, family: 6 });
+  }
+}
 
 /** HTML 转纯文本：去掉脚本、样式、标签，压缩空白 */
 /**
@@ -44,20 +192,28 @@ function htmlToText(html: string): string {
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<!--[\s\S]*?-->/g, " ")
+    // 表格按“列 | 列”和换行输出，避免扁平化后把 Truss 与 Layout 等相邻列看混
+    .replace(/<\/t[dh]\s*>/gi, " | ")
+    .replace(/<\/tr\s*>/gi, " __ROW_BREAK__ ")
+    .replace(/<br\s*\/?>/gi, " __LINE_BREAK__ ")
     .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ")
+    .replace(/&nbsp;|&thinsp;/gi, " ")
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&amp;/g, "&")
     .replace(/&quot;/g, '"')
     .replace(/\s+/g, " ")
+    .replace(/\s*__ROW_BREAK__\s*/g, "\n")
+    .replace(/\s*__LINE_BREAK__\s*/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
 /** 解码常见 HTML 实体，避免链接和标题里出现 &amp; 之类的原始字符 */
 function decodeHtmlEntities(input: string): string {
   return String(input || "")
-    .replace(/&nbsp;/g, " ")
+    .replace(/&nbsp;|&thinsp;/gi, " ")
     .replace(/&quot;/g, '"')
     .replace(/&#39;/g, "'")
     .replace(/&lt;/g, "<")
@@ -250,7 +406,7 @@ function formatExtracted(links: ExtractedLink[], images: ExtractedImage[]): stri
     const body = links
       .map((item, index) => index + 1 + ". " + (item.text ? item.text + "：" : "") + item.url)
       .join("\n");
-    sections.push("页面链接（最多20条）：\n" + body);
+    sections.push("页面链接：\n" + body);
   }
 
   if (images.length > 0) {
@@ -261,6 +417,44 @@ function formatExtracted(links: ExtractedLink[], images: ExtractedImage[]): stri
   }
 
   return sections.join("\n\n");
+}
+
+/** 提取页面里的 GET 搜索表单，给出可直接拼关键词调用的 URL（很多站点的栏目搜索只有表单没有普通链接） */
+function extractSearchForms(html: string, baseUrl: string): string[] {
+  const out: string[] = [];
+  const formRe = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+  let fm: RegExpExecArray | null;
+  while ((fm = formRe.exec(html)) !== null && out.length < 3) {
+    const attrs = fm[1] || "";
+    const body = fm[2] || "";
+    const methodMatch = /\bmethod\s*=\s*["']?([a-z]+)/i.exec(attrs);
+    const method = (methodMatch ? methodMatch[1] : "get").toLowerCase();
+    if (method !== "get") continue;
+    const actionMatch = /\baction\s*=\s*["']([^"']*)["']/i.exec(attrs);
+    const action = normalizeUrl(decodeEntities(actionMatch ? actionMatch[1] : ""), baseUrl);
+    if (!action) continue;
+    const inputs = body.match(/<input\b[^>]*>/gi) || [];
+    if (inputs.length === 0 || inputs.length > 6) continue;
+    for (const tag of inputs) {
+      const typeMatch = /\btype\s*=\s*["']?([a-z]+)/i.exec(tag);
+      const type = (typeMatch ? typeMatch[1] : "text").toLowerCase();
+      if (type === "hidden" || type === "submit" || type === "checkbox" || type === "radio") continue;
+      const nameMatch = /\bname\s*=\s*["']([^"']+)["']/i.exec(tag);
+      if (!nameMatch) continue;
+      const phMatch = /\bplaceholder\s*=\s*["']([^"']*)["']/i.exec(tag);
+      const titleMatch = /\btitle\s*=\s*["']([^"']*)["']/i.exec(tag);
+      const hint = decodeHtmlEntities((phMatch ? phMatch[1] : "") || "");
+      const tip = decodeHtmlEntities((titleMatch ? titleMatch[1] : "") || "");
+      const sep = action.indexOf("?") >= 0 ? "&" : "?";
+      let line = "页面 GET 搜索表单：" + action + sep + nameMatch[1] + "=关键词";
+      if (hint) line += "（输入框提示：" + hint.slice(0, 60);
+      if (tip) line += (hint ? "；说明：" : "（说明：") + tip.slice(0, 120);
+      if (hint || tip) line += "）";
+      out.push(line);
+      break;
+    }
+  }
+  return out;
 }
 
 /** 识别搜索引擎结果页，返回命中的搜索引擎名，否则返回空字符串 */
@@ -648,7 +842,7 @@ async function crawlListByDateRange(
     const pageUrl = buildPageUrl(baseUrl, pageNo);
     if (!pageUrl) return null;
     try {
-      const res = await fetch(pageUrl, {
+      const res = await fetchPageSmart(pageUrl, {
         headers: {
           "User-Agent": ua,
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -914,14 +1108,9 @@ export const webFetchTool: Tool = {
         agent: proxyAgentForUrl(url),
         timeout: 20000,
       };
-      // 403/429/5xx 多为偶发风控或服务端抖动：先重试一次再决定是否放弃。
-      let res = await fetch(url, fetchOptions);
-      let status = res.status;
-      if (status === 403 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
-        await new Promise((resolve) => setTimeout(resolve, 600));
-        res = await fetch(url, fetchOptions);
-        status = res.status;
-      }
+      // 403/429/5xx 多为偶发风控或服务端抖动：先重试一次、必要时换 IPv6 再决定是否放弃。
+      const res = await fetchPageSmart(url, fetchOptions);
+      const status = res.status;
 
       if (!res.ok) {
         const ct0 = res.headers.get("content-type") || "";
@@ -1012,9 +1201,13 @@ export const webFetchTool: Tool = {
           .replace(/<script[\s\S]*?<\/script>/gi, " ")
           .replace(/<style[\s\S]*?<\/style>/gi, " ")
           .replace(/<!--[\s\S]*?-->/g, " ");
-        const links = extractLinks(extractionHtml, url, 20);
+        const links = extractLinks(extractionHtml, url, 45);
         const images = extractImages(extractionHtml, url, 10);
         extracted = formatExtracted(links, images);
+        const searchForms = extractSearchForms(extractionHtml, url);
+        if (searchForms.length > 0) {
+          extracted += "\n\n" + searchForms.join("\n");
+        }
         // 首页/频道首页：额外探测栏目列表页入口及标题（如“本科生通知” -> /cs/22291/list.htm）
         try {
           const pathname = new URL(url).pathname;
