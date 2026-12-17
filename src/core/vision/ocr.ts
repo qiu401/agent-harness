@@ -1,6 +1,7 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
+import fetch from "node-fetch";
 import { execFile } from "child_process";
 import { proxyAgentForUrl } from "../proxy";
 

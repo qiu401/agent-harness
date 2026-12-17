@@ -136,6 +136,12 @@ function usage(): void {
 
 async function main(): Promise<void> {
   const argv = process.argv.slice(2);
+  const inheritedLlm = {
+    apiKey: process.env.LLM_API_KEY || "",
+    baseUrl: process.env.LLM_BASE_URL || "",
+    model: process.env.LLM_MODEL || "",
+  };
+
   const command = argv[0] || "chat";
 
   if (command === "chat") {
@@ -180,6 +186,7 @@ async function main(): Promise<void> {
   if (command === "bench") {
     let baseUrl = "";
     let apiKey = "";
+    let model = "";
     let prompt = "";
 
     for (let i = 1; i < argv.length; i++) {
@@ -190,6 +197,9 @@ async function main(): Promise<void> {
       } else if (item === "--key") {
         apiKey = argv[i + 1] || "";
         i++;
+      } else if (item === "--model") {
+        model = argv[i + 1] || "";
+        i++;
       } else if (item === "prompt") {
         prompt = argv.slice(i + 1).join(" ");
         break;
@@ -197,11 +207,7 @@ async function main(): Promise<void> {
     }
     if (!prompt) prompt = readStdin().trim();
 
-    // Bench 模式必须与本地调试配置隔离：只使用 Runner 下发的模型地址和临时凭据，
-    // 不继承本地 .env 里的第三方模型、模型名或搜索 API Key。
-    delete process.env.LLM_BASE_URL;
-    delete process.env.LLM_API_KEY;
-    delete process.env.LLM_MODEL;
+    // Bench 模式隔离本地 .env 的搜索 Key；Runner 注入的模型地址、Key 和模型名必须保留。
     for (const key of ["BOCHA_API_KEY", "ZHIPUAI_API_KEY", "TAVILY_API_KEY", "SERPER_API_KEY"]) {
       delete process.env[key];
     }
@@ -216,8 +222,9 @@ async function main(): Promise<void> {
       }
     }
 
-    if (baseUrl) process.env.LLM_BASE_URL = baseUrl;
-    if (apiKey) process.env.LLM_API_KEY = apiKey;
+    process.env.LLM_BASE_URL = baseUrl || inheritedLlm.baseUrl || process.env.LLM_BASE_URL || "";
+    process.env.LLM_API_KEY = apiKey || inheritedLlm.apiKey || process.env.LLM_API_KEY || "";
+    process.env.LLM_MODEL = model || inheritedLlm.model || process.env.LLM_MODEL || "";
 
     const steps: LoopStep[] = [];
     const result = await runAgentLoop(runtime.session, prompt, {
