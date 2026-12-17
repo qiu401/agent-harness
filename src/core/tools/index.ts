@@ -38,7 +38,9 @@ export function openAiToolSchemas(): any[] {
             { type: "string", description },
           ])
         ),
-        required: Object.keys(tool.parameters),
+        required: Object.entries(tool.parameters)
+          .filter(([, description]) => !/^可选/.test(description) && !/默认/.test(description))
+          .map(([key]) => key),
       },
     },
   }));
