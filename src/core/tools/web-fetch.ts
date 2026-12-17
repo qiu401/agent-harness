@@ -8,7 +8,7 @@ import { decodeEntities } from "./search/html-util";
  * 有些站点对搜索页/列表页先返回“请点击继续”的过渡页（429/403），表单里是几个 hidden 字段
  * 加一个 submit 按钮，提交后种 session cookie 再 302 到结果页。这里自动完成这一步。
  */
-async function followContinueForm(url: string, html: string, options: any): Promise<any> {
+async function followContinueForm(url: string, html: string, options: any, extra?: any): Promise<any> {
   const formRe = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
   let chosenAttrs = "";
   let chosenBody = "";
@@ -72,7 +72,8 @@ async function followContinueForm(url: string, html: string, options: any): Prom
   const sep = actionUrl.indexOf("?") >= 0 ? "&" : "?";
   const nextUrl = actionUrl + sep + params.toString();
   const headers = { ...(options.headers || {}), "User-Agent": "Mozilla/5.0", Accept: "*/*" };
-  let r = await fetch(nextUrl, { ...options, headers, redirect: "manual" });
+  const baseOptions = extra ? { ...options, ...extra } : options;
+  let r = await fetch(nextUrl, { ...baseOptions, headers, redirect: "manual" });
   if (r.status >= 300 && r.status < 400) {
     const loc = r.headers.get("location");
     if (!loc) return null;
@@ -86,34 +87,96 @@ async function followContinueForm(url: string, html: string, options: any): Prom
     const cookie = rawCookies.map((c) => c.split(";")[0]).join("; ");
     const followHeaders: any = { ...headers, Referer: nextUrl };
     if (cookie) followHeaders.Cookie = cookie;
-    r = await fetch(nextLoc, { ...options, headers: followHeaders });
+    r = await fetch(nextLoc, { ...baseOptions, headers: followHeaders });
   }
   return r.ok ? r : null;
 }
 
 /**
- * 带网络层兜底的抓取：同一域名在 IPv4 上被 403/超时时，自动改用 IPv6 重试
- * （部分站点只屏蔽 IPv4 的机房 IP 段，或本机 IPv4 路由不可达而 IPv6 正常）。
+ * 公共文本代理兜底：部分云服务器的出口 IP 会被目标站直接丢包/超时，
+ * 直连、换 UA、换 IPv4/IPv6 都不通时，经公共 CORS 代理取原始 HTML。
+ */
+async function fetchViaPublicTextProxy(url: string): Promise<any | null> {
+  const proxyUrl = "https://api.allorigins.win/get?url=" + encodeURIComponent(url);
+  try {
+    const r = await fetch(proxyUrl, {
+      headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json,*/*" },
+      timeout: 25000,
+    });
+    if (!r.ok) return null;
+    const raw = await r.text();
+    let html = "";
+    try {
+      const data: any = JSON.parse(raw);
+      html = String((data && (data.contents || data.content)) || "");
+    } catch {
+      return null;
+    }
+    if (html.trim().length < 80 || /^error code: 5\d\d/i.test(html.trim())) return null;
+    return new FetchResponse(html, {
+      status: 200,
+      statusText: "OK",
+      headers: { "content-type": "text/html; charset=utf-8" } as any,
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 带网络层兜底的抓取：WAF 拦完整 Chrome UA 时换极简 UA；
+ * 云服务器常见 IPv6 只有 DNS 记录但没有路由，导致默认请求超时，因此强制 IPv4 再试；
+ * 直连仍超时时再走公共文本代理，避免服务器出口被目标站丢包时整题失败。
  */
 async function fetchPageSmart(url: string, options: any): Promise<any> {
   const attempt = (extra?: any) => fetch(url, extra ? { ...options, ...extra } : options);
+  const simpleHeaders = { ...(options.headers || {}), "User-Agent": "Mozilla/5.0", Accept: "*/*" };
+  const quick = { timeout: Math.min(Number(options.timeout) || 20000, 12000) };
+  let res: any;
   try {
-    let res = await attempt();
-    if (res.status === 403 || res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) {
-      await new Promise((resolve) => setTimeout(resolve, 600));
-      res = await attempt();
+    // 默认强制 IPv4：不少云主机只有 AAAA 记录却没有 IPv6 路由，默认解析会一直挂到超时。
+    // 如果目标站确实只支持 IPv6，下面的 catch 分支会再显式试 family:6。
+    res = await attempt(options.agent ? undefined : { family: 4 });
+  } catch (err) {
+    if (options.agent) {
+      const proxied = await fetchViaPublicTextProxy(url);
+      if (proxied) return proxied;
+      throw err;
     }
-    if (!res.ok && (res.status === 403 || res.status === 451 || res.status === 503)) {
-      // 不少站点的 WAF 会专门拦截伪装成完整 Chrome 的机房请求，换极简 UA 反而能过；
-      // 若本机 IPv4 被整段拒绝，再叠加 IPv6 试一次。
-      const headers = options.headers || {};
-      const simpleHeaders = { ...headers, "User-Agent": "Mozilla/5.0", Accept: "*/*" };
+    // 先强制 IPv4 + 极简 UA（服务器 IPv6 无路由/被丢包时这是最常见的恢复路径），再试 IPv6
+    try {
+      return await attempt({ headers: simpleHeaders, family: 4, ...quick });
+    } catch {
+      /* IPv4 也不通则继续 */
+    }
+    try {
+      return await attempt({ headers: simpleHeaders, family: 6, ...quick });
+    } catch {
+      /* IPv6 不可用则走公共代理 */
+    }
+    const proxied = await fetchViaPublicTextProxy(url);
+    if (proxied) return proxied;
+    throw err;
+  }
+
+  if (res.status === 403 || res.status === 429 || res.status === 500 || res.status === 502 || res.status === 503 || res.status === 504) {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    try {
+      res = await attempt(options.agent ? undefined : { family: 4 });
+    } catch {
+      /* 落到下方换 UA/IPv4 逻辑 */
+    }
+  }
+
+  if (!res.ok && (res.status === 403 || res.status === 429 || res.status === 451 || res.status === 503)) {
+    // 不少站点的 WAF 会专门拦截伪装成完整 Chrome 的机房请求，换极简 UA 反而能过；
+    const trySimple = async (extra?: any) => {
       try {
-        let simple = await attempt({ headers: simpleHeaders });
+        let simple: any = await attempt({ headers: simpleHeaders, ...quick, ...(extra || {}) });
         if (simple.ok) return simple;
         if (simple.status === 429 || simple.status === 403) {
           const html = await simple.text();
-          const continued = await followContinueForm(url, html, options).catch(() => null);
+          const continued = await followContinueForm(url, html, options, extra).catch(() => null);
           if (continued) return continued;
           simple = new FetchResponse(html, {
             status: simple.status,
@@ -121,35 +184,27 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
             headers: simple.headers as any,
           });
         }
-        // 继续换 IPv6 尝试
-        if (!options.agent) {
-          try {
-            const ipv6 = await attempt({ headers: simpleHeaders, family: 6 });
-            if (ipv6.ok) return ipv6;
-          } catch {
-            /* IPv6 不可用 */
-          }
-        }
         return simple;
       } catch {
-        /* 换 UA 仍失败则落回原响应 */
+        return null;
       }
-      if (!options.agent) {
-        try {
-          const ipv6 = await attempt({ headers: simpleHeaders, family: 6 });
-          if (ipv6.ok) return ipv6;
-        } catch {
-          /* IPv6 不可用则保持原响应 */
-        }
-      }
+    };
+
+    let simple = await trySimple();
+    if (simple && simple.ok) return simple;
+    if (!options.agent) {
+      // 先对比直连更小的超时强制 IPv4（云服务器 IPv6 黑洞时，默认解析可能一直挂到超时）
+      const ipv4 = await trySimple({ family: 4 });
+      if (ipv4 && ipv4.ok) return ipv4;
+      const ipv6 = await trySimple({ family: 6 });
+      if (ipv6 && ipv6.ok) return ipv6;
+      if (ipv4) simple = ipv4;
     }
-    return res;
-  } catch (err) {
-    if (options.agent) throw err;
-    // 直连时连接失败/超时，再试 IPv6（同时换极简 UA）
-    const headers = options.headers || {};
-    return await attempt({ headers: { ...headers, "User-Agent": "Mozilla/5.0", Accept: "*/*" }, family: 6 });
+    const proxied = await fetchViaPublicTextProxy(url);
+    if (proxied) return proxied;
+    if (simple) return simple;
   }
+  return res;
 }
 
 /** HTML 转纯文本：去掉脚本、样式、标签，压缩空白 */
