@@ -221,6 +221,8 @@ export interface NativeToolCall {
 export interface NativeToolCompletion {
   content: string;
   toolCalls: NativeToolCall[];
+  /** 思考模式（如 deepseek-reasoner）返回的推理内容，后续工具回合必须原样回传 */
+  reasoningContent?: string;
 }
 
 /** 使用 OpenAI 原生 tool_calls 请求；平台网关需要据此记录一次模型发起的工具调用。 */
@@ -262,9 +264,9 @@ export async function chatCompletionTool(
   }
 
   const data = (await res.json()) as ChatCompletionResponse & {
-    choices?: Array<{ message?: { content?: string; tool_calls?: any[] } }>;
+    choices?: Array<{ message?: { content?: string; tool_calls?: any[]; reasoning_content?: string } }>;
   };
-  const message = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message : {};
+  const message: any = data.choices && data.choices[0] && data.choices[0].message ? data.choices[0].message : {};
   const toolCalls: NativeToolCall[] = (message.tool_calls || []).map((tc: any) => {
     let args: Record<string, any> = {};
     try {
@@ -279,7 +281,11 @@ export async function chatCompletionTool(
     };
   });
 
-  return { content: message.content || "", toolCalls };
+  return {
+    content: message.content || "",
+    toolCalls,
+    reasoningContent: typeof message.reasoning_content === "string" ? message.reasoning_content : undefined,
+  };
 }
 
 /** 构造系统提示词：注入当前日期、工具清单与决策协议 */

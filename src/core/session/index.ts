@@ -13,6 +13,8 @@ export interface ChatMessage {
   toolCallId?: string;
   toolName?: string;
   toolCalls?: any[];
+  /** 思考模式下 assistant 消息附带的推理内容（工具回合必须回传） */
+  reasoningContent?: string;
 }
 
 export interface SessionRecord extends ChatMessage {
@@ -41,7 +43,11 @@ export class Session {
   }
 
   /** 追加一条消息，同时写入轨迹文件 */
-  addMessage(role: ChatRole, content: string, meta?: { toolCallId?: string; toolName?: string; toolCalls?: any[] }): void {
+  addMessage(
+    role: ChatRole,
+    content: string,
+    meta?: { toolCallId?: string; toolName?: string; toolCalls?: any[]; reasoningContent?: string }
+  ): void {
     const record: SessionRecord = {
       role,
       content,
@@ -49,6 +55,7 @@ export class Session {
       toolCallId: meta?.toolCallId,
       toolName: meta?.toolName,
       toolCalls: meta?.toolCalls,
+      reasoningContent: meta?.reasoningContent,
     };
     this.messages.push(record);
     try {
@@ -76,6 +83,7 @@ export class Session {
       toolCallId: m.toolCallId,
       toolName: m.toolName,
       toolCalls: m.toolCalls,
+      reasoningContent: m.reasoningContent,
     }));
   }
 }

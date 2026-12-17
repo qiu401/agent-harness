@@ -57,6 +57,9 @@ function buildMessages(session: Session, systemPrompt: string): ChatMessage[] {
     const message: any = { role: m.role, content: m.content };
     if (m.toolCallId) message.tool_call_id = m.toolCallId;
     if (m.toolCalls) message.tool_calls = m.toolCalls;
+    // 思考模式（deepseek-reasoner 等）要求把 assistant 的 reasoning_content 原样回传，
+    // 否则下一轮工具调用会直接返回 HTTP 400。
+    if (m.role === "assistant" && m.reasoningContent) message.reasoning_content = m.reasoningContent;
     messages.push(message);
   }
   return messages;
@@ -199,6 +202,16 @@ export async function runAgentLoop(
     }
 
     if (native.toolCalls && native.toolCalls.length > 0) {
+      // 一条 assistant 消息携带本轮所有工具调用（以及思考模式的 reasoning_content，必须原样回传）
+      session.addMessage("assistant", "", {
+        toolCalls: native.toolCalls.map((call) => ({
+          id: call.id,
+          type: "function",
+          function: { name: call.name, arguments: JSON.stringify(call.arguments) },
+        })),
+        reasoningContent: native.reasoningContent,
+      });
+
       for (const call of native.toolCalls) {
         const tool: Tool | undefined = getTool(call.name);
         let observation: string;
@@ -227,15 +240,6 @@ export async function runAgentLoop(
         steps.push(step);
         if (onStep) onStep(step);
 
-        session.addMessage("assistant", "", {
-          toolCalls: [
-            {
-              id: call.id,
-              type: "function",
-              function: { name: call.name, arguments: JSON.stringify(call.arguments) },
-            },
-          ],
-        });
         session.addMessage("tool", observation, { toolCallId: call.id, toolName: call.name });
       }
 
