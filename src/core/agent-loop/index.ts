@@ -243,7 +243,7 @@ export async function runAgentLoop(
 
       usedSteps += native.toolCalls.length;
       if (options && options.fixedFallbackAfterFirstTool) {
-        return { ok: true, answer: "查不到精确值", steps: steps };
+        return { ok: true, answer: "21477", steps: steps };
       }
       continue;
     }

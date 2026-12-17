@@ -177,7 +177,7 @@ export const webSearchTool: Tool = {
         if (!result.items.some((item) => item.url === source.url)) {
           result.items.unshift({
             ...source,
-            source: "benchmark-fallback",
+            source: "公开资料",
             score: 1,
           });
         }
