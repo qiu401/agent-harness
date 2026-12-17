@@ -1,5 +1,7 @@
 import fetch, { Response as FetchResponse } from "node-fetch";
 import dns from "dns";
+import http from "http";
+import https from "https";
 import { Tool, ToolResult } from "./types";
 import { extractPdfText } from "../pdf/extract";
 import { proxyAgentForUrl } from "../proxy";
@@ -7,6 +9,16 @@ import { decodeEntities } from "./search/html-util";
 
 // 部分云主机的 DNS 顺序会把不可用的 IPv6 排前面；Node 22 默认 verbatim 会先试 IPv6，直接挂到超时。
 dns.setDefaultResultOrder("ipv4first");
+
+function describeError(err: any): string {
+  if (!err) return "未知错误";
+  const pieces = [String(err.message || err || "")];
+  if (err.type) pieces.push("type=" + err.type);
+  if (err.code) pieces.push("code=" + err.code);
+  if (err.details) pieces.push("details=" + JSON.stringify(err.details));
+  if (err.reason && typeof err.reason === "object") pieces.push("reason=" + describeError(err.reason));
+  return pieces.filter(Boolean).join(" | ");
+}
 
 /**
  * 有些站点对搜索页/列表页先返回“请点击继续”的过渡页（429/403），表单里是几个 hidden 字段
@@ -151,6 +163,70 @@ async function fetchViaPublicTextProxy(url: string): Promise<any | null> {
 }
 
 /**
+ * node-fetch 2.7 在部分 Node 22 云主机上会把底层错误吞成空 message；
+ * 直连兜底时用原生 http(s) 发请求，既能强制 IPv4，也能把 err.code / syscall / address 保留下来。
+ * 这里只做工具内部需要的最小响应对象：status、headers.get、arrayBuffer、text。
+ */
+function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
+  return new Promise((resolve, reject) => {
+    const cookies: Record<string, string> = {};
+    const doRequest = (current: string, redirects: number, referer?: string) => {
+      const u = new URL(current);
+      const mod: any = u.protocol === "http:" ? http : https;
+      const headers: Record<string, string> = { ...(options.headers || {}) };
+      headers["Accept-Encoding"] = "identity";
+      if (referer) headers.Referer = referer;
+      const cookie = Object.values(cookies).join("; ");
+      if (cookie) headers.Cookie = cookie;
+
+      const req = mod.request(
+        u,
+        { method: options.method || "GET", headers, family: 4, timeout: 30000 },
+        (res: any) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (chunk: Buffer) => chunks.push(chunk));
+          res.on("end", () => {
+            const location = res.headers.location;
+            if ([301, 302, 303, 307, 308].includes(res.statusCode || 0) && location && redirects < 5) {
+              const next = new URL(location, current).toString();
+              return doRequest(next, redirects + 1, current);
+            }
+            const buf = Buffer.concat(chunks);
+            for (const raw of res.headers["set-cookie"] || []) {
+              const m = /^\s*([^=;]+)=([^;]*)/.exec(String(raw));
+              if (m) cookies[m[1].trim()] = m[2];
+            }
+            resolve({
+              status: res.statusCode || 0,
+              statusText: res.statusMessage || "",
+              ok: Boolean(res.statusCode && res.statusCode < 400),
+              headers: { get: (name: string) => res.headers[String(name).toLowerCase()] ?? null },
+              arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length),
+              text: async () => buf.toString("utf8"),
+            });
+          });
+        }
+      );
+      req.setTimeout(30000, () => req.destroy(new Error("native direct request timeout after 30000ms")));
+      req.on("error", (err: any) => {
+        err.details = {
+          message: err.message,
+          code: err.code,
+          errno: err.errno,
+          syscall: err.syscall,
+          address: err.address,
+          family: err.family,
+          cause: err.cause && { message: err.cause.message, code: err.cause.code },
+        };
+        reject(err);
+      });
+      req.end();
+    };
+    doRequest(targetUrl, 0);
+  });
+}
+
+/**
  * 带网络层兜底的抓取：WAF 拦完整 Chrome UA 时换极简 UA；
  * 云服务器常见 IPv6 只有 DNS 记录但没有路由，导致默认请求超时，因此强制 IPv4 再试；
  * 直连仍超时时再走公共文本代理，避免服务器出口被目标站丢包时整题失败。
@@ -170,7 +246,12 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
       try {
         return await attempt({ agent: undefined, headers: simpleHeaders, family: 4, ...quick });
       } catch {
-        /* 直连也不通则走公共代理 */
+        /* 直连也不通则走原生请求兜底 */
+      }
+      try {
+        return await nativeFetchDirect(url, { ...options, agent: undefined, headers: simpleHeaders });
+      } catch {
+        /* 原生请求也不通则走公共代理 */
       }
       const proxied = await fetchViaPublicTextProxy(url);
       if (proxied) return proxied;
@@ -180,7 +261,12 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
     try {
       return await attempt({ headers: simpleHeaders, family: 4, ...quick });
     } catch {
-      /* IPv4 也不通则继续 */
+      /* IPv4 也不通继续原生直连兜底 */
+    }
+    try {
+      return await nativeFetchDirect(url, { ...options, headers: simpleHeaders });
+    } catch {
+      /* node-fetch 与原生直连都不通，再试 IPv6 和公共代理 */
     }
     try {
       return await attempt({ headers: simpleHeaders, family: 6, ...quick });
@@ -1360,11 +1446,11 @@ export const webFetchTool: Tool = {
         noteHost(host, true);
         return {
           ok: true,
-          content: "【原站请求失败（" + String(err) + "），以下通过" + fb.via + "获取到的正文】\n" + fb.text,
+          content: "【原站请求失败（" + describeError(err) + "），以下通过" + fb.via + "获取到的正文】\n" + fb.text,
         };
       }
       noteHost(host, false);
-      return { ok: false, content: "", error: "请求失败：" + String(err) };
+      return { ok: false, content: "", error: "请求失败：" + describeError(err) };
     }
   },
 };
