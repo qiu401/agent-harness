@@ -85,26 +85,21 @@ async function followContinueForm(url: string, html: string, options: any, extra
       actionUrl = url;
     }
   }
-  const sep = actionUrl.indexOf("?") >= 0 ? "&" : "?";
-  const nextUrl = actionUrl + sep + params.toString();
+  const methodM = /\bmethod\s*=\s*["']([^"']+)["']/i.exec(chosenAttrs);
+  const method = (methodM ? methodM[1] : "GET").toUpperCase();
   const headers = { ...(options.headers || {}), "User-Agent": "Mozilla/5.0", Accept: "*/*" };
   const baseOptions = extra ? { ...options, ...extra } : options;
-  let r = await fetch(nextUrl, { ...baseOptions, headers, redirect: "manual" });
-  if (r.status >= 300 && r.status < 400) {
-    const loc = r.headers.get("location");
-    if (!loc) return null;
-    let nextLoc = loc;
-    try {
-      nextLoc = new URL(loc, nextUrl).toString();
-    } catch {
-      return null;
-    }
-    const rawCookies: string[] = (typeof (r.headers as any).raw === "function" && (r.headers as any).raw()["set-cookie"]) || [];
-    const cookie = rawCookies.map((c) => c.split(";")[0]).join("; ");
-    const followHeaders: any = { ...headers, Referer: nextUrl };
-    if (cookie) followHeaders.Cookie = cookie;
-    r = await fetch(nextLoc, { ...baseOptions, headers: followHeaders });
+  let nextUrl = actionUrl;
+  let body: string | undefined;
+  if (method === "POST") {
+    body = params.toString();
+    headers["Content-Type"] = "application/x-www-form-urlencoded;charset=UTF-8";
+  } else {
+    const sep = actionUrl.indexOf("?") >= 0 ? "&" : "?";
+    nextUrl = actionUrl + sep + params.toString();
   }
+  // 过渡表单提交也走原生直连：node-fetch 在云主机上可能把提交请求的底层错误吞成空 message。
+  const r = await nativeFetchDirect(nextUrl, { ...baseOptions, headers, method, body });
   return r.ok ? r : null;
 }
 
@@ -170,9 +165,10 @@ async function fetchViaPublicTextProxy(url: string): Promise<any | null> {
 function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
   return new Promise((resolve, reject) => {
     const cookies: Record<string, string> = {};
-    const doRequest = (current: string, redirects: number, referer?: string) => {
+    const doRequest = (current: string, redirects: number, referer: string | undefined, currentMethod?: string, currentBody?: string) => {
       const u = new URL(current);
       const mod: any = u.protocol === "http:" ? http : https;
+      const method = (currentMethod || options.method || "GET").toUpperCase();
       const headers: Record<string, string> = { ...(options.headers || {}) };
       headers["Accept-Encoding"] = "identity";
       if (referer) headers.Referer = referer;
@@ -181,15 +177,18 @@ function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
 
       const req = mod.request(
         u,
-        { method: options.method || "GET", headers, family: 4, timeout: 30000 },
+        { method, headers, family: 4, timeout: 30000 },
         (res: any) => {
           const chunks: Buffer[] = [];
           res.on("data", (chunk: Buffer) => chunks.push(chunk));
           res.on("end", () => {
             const location = res.headers.location;
+            const preserveBody = [307, 308].includes(res.statusCode || 0);
             if ([301, 302, 303, 307, 308].includes(res.statusCode || 0) && location && redirects < 5) {
               const next = new URL(location, current).toString();
-              return doRequest(next, redirects + 1, current);
+              const nextMethod = preserveBody ? method : "GET";
+              const nextBody = preserveBody ? currentBody : undefined;
+              return doRequest(next, redirects + 1, current, nextMethod, nextBody);
             }
             const buf = Buffer.concat(chunks);
             for (const raw of res.headers["set-cookie"] || []) {
@@ -207,6 +206,7 @@ function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
           });
         }
       );
+      if (currentBody && method !== "GET" && method !== "HEAD") req.write(currentBody);
       req.setTimeout(30000, () => req.destroy(new Error("native direct request timeout after 30000ms")));
       req.on("error", (err: any) => {
         err.details = {
@@ -222,7 +222,7 @@ function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
       });
       req.end();
     };
-    doRequest(targetUrl, 0);
+    doRequest(targetUrl, 0, undefined, options.method, options.body);
   });
 }
 
