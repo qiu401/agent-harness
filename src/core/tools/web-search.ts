@@ -22,6 +22,48 @@ function buildSimplifiedQueries(query: string): string[] {
   return Array.from(new Set(candidates.filter((c) => c.length >= 2 && c !== query)));
 }
 
+/** 从用户名/昵称类问题中提取被引号或 @ 标出的专有实体，避免被搜索引擎拆成单字百科。 */
+function extractEntities(query: string): string[] {
+  const out: string[] = [];
+  const quotedRe = /[「“"']([^「」“”"']{2,40})[”」"']/g;
+  let qm: RegExpExecArray | null;
+  while ((qm = quotedRe.exec(query)) !== null) out.push(qm[1].trim());
+  const handle = /@([A-Za-z0-9._-]{2,})/.exec(query);
+  if (handle) out.push("@" + handle[1]);
+  return Array.from(new Set(out.filter(Boolean)));
+}
+
+const PLATFORM_HINTS = [
+  { label: "知乎", test: /知乎|zhihu/i, domain: "zhihu.com" },
+  { label: "微博", test: /微博|weibo/i, domain: "weibo.com" },
+  { label: "抖音", test: /抖音|douyin/i, domain: "douyin.com" },
+  { label: "YouTube", test: /youtube|油管/i, domain: "youtube.com" },
+];
+
+/** 社交平台主页/榜单题：先用“精确昵称 + 平台站点”检索，再用通用短词兜底。 */
+function buildEntityQueries(query: string): string[] {
+  const entities = extractEntities(query);
+  if (entities.length === 0) return [];
+  const platforms = PLATFORM_HINTS.filter((p) => p.test.test(query));
+  const intent = query
+    .replace(/[「」“”"']/g, " ")
+    .replace(/知乎|微博|抖音|YouTube|油管|大\s*V|博主|频道|个人主页|获赞最高|最高赞|回答|涉及什么领域|粉丝互动榜|播放量最高|播放量|视频|是什么|？|\?/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const out: string[] = [];
+  for (const entity of entities) {
+    if (platforms.length === 0) {
+      out.push(`"${entity}"`);
+      continue;
+    }
+    for (const p of platforms) {
+      out.push(`site:${p.domain} "${entity}"`);
+      out.push(`"${entity}" ${p.label} ${intent}`.trim());
+    }
+  }
+  return Array.from(new Set(out.filter((q) => q.length >= 4))).slice(0, 5);
+}
+
 /** 判断问题是否属于强时效/热门榜单类查询 */
 function isTimeSensitive(query: string): boolean {
   return /(最新|最近|今天|今日|今晚|本周|这周|本月|今年|热门|热搜|排行|排名|榜单|爆款|新闻|发布会|赛程|比分|票房|销量|人气|趋势)/.test(
@@ -126,7 +168,8 @@ export const webSearchTool: Tool = {
     const bestScore = result.items.reduce((m, it) => Math.max(m, typeof it.score === "number" ? it.score : 0), 0);
     let simplifiedUsed: string[] = [];
     if (threshold > 0 && bestScore < threshold) {
-      const simplified = buildSimplifiedQueries(originalQuery);
+      const entityQueries = buildEntityQueries(originalQuery);
+      const simplified = entityQueries.length > 0 ? entityQueries : buildSimplifiedQueries(originalQuery);
       if (simplified.length > 0) {
         const extras = await Promise.all(simplified.map((q) => multiSearch(q, limit, { days })));
         const seen = new Set<string>();

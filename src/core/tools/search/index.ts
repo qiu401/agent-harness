@@ -111,6 +111,16 @@ function tokenize(query: string): string[] {
   return Array.from(new Set(words.concat(grams)));
 }
 
+/** 题目点名的社交平台域名：同类结果即使摘要很弱，也应优先于单字百科等导航错配页。 */
+function platformDomainsFromQuery(query: string): string[] {
+  const domains: string[] = [];
+  if (/知乎|zhihu/i.test(query)) domains.push("zhihu.com");
+  if (/微博|weibo/i.test(query)) domains.push("weibo.com", "weibo.cn");
+  if (/抖音|douyin/i.test(query)) domains.push("douyin.com", "iesdouyin.com");
+  if (/youtube|油管/i.test(query)) domains.push("youtube.com", "youtu.be");
+  return domains;
+}
+
 /** 计算单条结果与检索词的相关度（0-1） */
 function relevanceScore(query: string, item: SearchResultItem): number {
   const tokens = tokenize(query);
@@ -137,6 +147,9 @@ function relevanceScore(query: string, item: SearchResultItem): number {
     if (u.pathname === "/" || u.pathname === "") score -= 0.15;
     // 摘要为空的结果信息量太低
     if (!item.content || item.content.length < 10) score -= 0.1;
+    const host = new URL(item.url).hostname.toLowerCase();
+    const preferred = platformDomainsFromQuery(query);
+    if (preferred.some((d) => host === d || host.endsWith("." + d))) score += 0.25;
   } catch {
     score -= 0.1;
     }
