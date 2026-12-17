@@ -235,19 +235,11 @@ export async function multiSearch(
       return true;
     };
 
-    // 第一轮：每个后端的第一条
+    // 先收集所有后端的去重结果，再统一做相关性打分与截断，
+    // 避免某一后端返回大量低相关结果时先把 limit 占满、挤掉其他后端的有效结果。
     for (const o of outcomes) {
-      if (items.length >= limit) break;
-      if (o.ok && o.items[0]) pushIfNew(o.items[0]);
-    }
-    // 第二轮：按优先级补齐剩余名额
-    for (const o of outcomes) {
-      if (items.length >= limit) break;
       if (!o.ok) continue;
-      for (let i = 1; i < o.items.length; i++) {
-        if (items.length >= limit) break;
-        pushIfNew(o.items[i]);
-      }
+      for (const it of o.items) pushIfNew(it);
     }
   }
 

@@ -312,8 +312,8 @@ export const webFetchTool: Tool = {
   parameters: {
     url: "目标网页的完整地址，例如 https://example.com",
     keyword:
-      "可选。你要在这篇文档里找的关键词（如“上市开支”“answer_count”）。长文档（财报、公告、PDF）一定要填它，" +
-      "工具会围绕该关键词截取上下文，不填则只返回开头部分，关键数字往往在很后面。多个词用空格分隔。",
+      "可选。你要在这篇文档里找的关键词（如“营收”“日期”）。长文档（财报、公告、PDF）一定要填它，" +
+      "工具会围绕该关键词截取上下文，不填则只返回开头部分，关键信息往往在很后面。多个词用空格分隔。",
   },
   async run(args: Record<string, any>): Promise<ToolResult> {
     const url: string = args.url;
@@ -333,7 +333,7 @@ export const webFetchTool: Tool = {
     }
     if (host) {
       const failed = hostFailures.get(host) || 0;
-      // API 端点（尤其知乎 members 接口）偶发 403 风控，不能因连续失败就熔断拉黑，否则永远拿不到数
+      // API 端点偶发风控，不能因连续失败就熔断拉黑，否则永远拿不到数
       if (failed >= 2 && !/\/api\//i.test(url)) {
         return {
           ok: false,
@@ -371,7 +371,6 @@ export const webFetchTool: Tool = {
         timeout: 20000,
       };
       // 403/429/5xx 多为偶发风控或服务端抖动：先重试一次再决定是否放弃。
-      // 实测知乎 members 接口带 include 参数时本机偶发 403，立刻重试即可拿到 200 + answer_count。
       let res = await fetch(url, fetchOptions);
       let status = res.status;
       if (status === 403 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
@@ -383,10 +382,10 @@ export const webFetchTool: Tool = {
       if (!res.ok) {
         noteHost(host, false);
         if (status === 403 || status === 401 || status === 429 || status === 503) {
-          // JSON API（尤其知乎）被 403 时，明确告诉模型这是单次风控、可换参数重试，而不是“接口不可达/需登录”
+          // JSON 接口被拦截时，明确告诉模型这是偶发风控、可换参数重试，而不是“接口不可达/需登录”
           const isJsonApi = /\/api\//i.test(url) || (res.headers.get("content-type") || "").indexOf("json") !== -1;
           const hint = isJsonApi
-            ? "这是 JSON 接口偶发风控，并非接口不可达或一定需要登录：请重试，或去掉 include 参数访问裸接口确认身份后重试，不要据此判定“查不到”。"
+            ? "这是 JSON 接口偶发拦截，并非接口不可达或一定需要登录：请稍后重试，或换一个参数或入口再试，不要据此判定“查不到”。"
             : "该站点拒绝程序访问（反爬或需登录）。不要在这个站点上反复重试，也不要换镜像硬试——" +
               "直接改用 web_search 结果里的摘要作答，或换一个能访问的来源。";
           return {

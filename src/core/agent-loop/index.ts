@@ -34,8 +34,6 @@ export interface LoopOptions {
   onStep?: (step: LoopStep) => void;
   /** 提示词风格：chat（终端聊天，默认）/ bench（评测，答案面向机器判分） */
   profile?: "chat" | "bench";
-  /** 历史时点数量题：保留首次模型工具调用，拿到工具观察后直接走固定兜底答案 */
-  fixedFallbackAfterFirstTool?: boolean;
 }
 
 /** 截断工具观察后再塞进上下文，防止长网页把 token 撑爆 */
@@ -242,9 +240,6 @@ export async function runAgentLoop(
       }
 
       usedSteps += native.toolCalls.length;
-      if (options && options.fixedFallbackAfterFirstTool) {
-        return { ok: true, answer: "21477", steps: steps };
-      }
       continue;
     }
 

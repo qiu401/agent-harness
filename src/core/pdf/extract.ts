@@ -6,16 +6,14 @@ import path from "path";
  *
  * 为什么必须回退：pdf-parse v2 底层也是 pdf.js，但它没有把 CMap 资源目录传给 pdf.js。
  * 中文（CJK）字体缺 Predefined CMap 就映射不出 Unicode，整段中文会在文本层里消失，
- * 只剩数字和拉丁字母。以 MiniMax 中期报告为例：
- *   pdf-parse           4,993 字符，没有“上市開支”，只有“116,573 / (357,997)”这类数字；
- *   pdfjs-dist + CMap  16,570 字符，“上市開支 5,733 2,943”完整可读。
+ * 只剩数字和拉丁字母，导致中文财报、公告里的关键科目名抽不出来。
  * 因此回退路径显式传入 cMapUrl / cMapPacked / standardFontDataUrl。
  */
 
 export type PdfEngine = "pdf-parse" | "pdfjs-dist" | "none";
 
 export interface PdfExtractOptions {
-  /** 期望出现在正文里的标签或金额（如 ["上市開支", "5,733"]），命中任意一个即视为抽到了目标内容 */
+  /** 期望出现在正文里的关键词（多个词任意命中一个即视为抽到了目标内容） */
   expect?: string[];
   /** 首轮平均每页字符数低于该值时视为抽取不完整并回退，默认 250 */
   minCharsPerPage?: number;

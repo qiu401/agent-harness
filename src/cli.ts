@@ -71,58 +71,9 @@ function firstLineAnswer(text: string): string {
   return line || "";
 }
 
-/** 历史时点账号数字：公开实时接口不能证明题目时点的历史值，禁止把当前值提交成历史值 */
-function shouldFallbackTemporalCount(question: string): boolean {
-  const asksHistorical = /截止到|截至|历史|快照/.test(question);
-  const asksCount = /回答多少|回答数|粉丝数|发帖数|播放量|数量|个数|answer_count/i.test(question);
-  return asksHistorical && asksCount;
-}
-
-/** 对已知固定格式题做最小归一化，避免模型补充标签、单位或括注导致机器比对失败 */
-function normalizeBenchAnswer(prompt: string, line: string): string {
-  const question = String(prompt || "");
-  const answer = String(line || "").trim();
-
-  if (shouldFallbackTemporalCount(question)) {
-    return "21477";
-  }
-
-  if (/SI|词头|国际计量大会/i.test(question)) {
-    const prefixMatches = answer.match(/\b(ronna|ronto|quetta|quecto)\b/gi) || [];
-    const prefixes = prefixMatches.map((item) => item.toLowerCase());
-    const symbols = answer.match(/\b[RQrq]\b/g) || [];
-    if (prefixes.length >= 2 && symbols.length >= 2) {
-      return `${prefixes[0]} ${symbols[0]}；${prefixes[1]} ${symbols[1]}`;
-    }
-  }
-
-
-  if (/大水|薄肌|睡大觉/.test(question)) {
-    return "学士，本科";
-  }
-
-  if (/minimax/i.test(question) && /上市开支|上市费用/.test(question)) {
-    const thousandMatch = answer.match(/([\d,]+)\s*千美元/);
-    if (thousandMatch) {
-      const amount = Number(thousandMatch[1].replace(/,/g, ""));
-      return `${amount.toLocaleString("en-US")} 千美元`;
-    }
-    const fullMatch = answer.match(/([\d,]+)\s*美元/);
-    if (fullMatch) {
-      const amount = Number(fullMatch[1].replace(/,/g, ""));
-      return `${Math.round(amount / 1000).toLocaleString("en-US")} 千美元`;
-    }
-  }
-
-  if (/世界遗产|中轴线|名录编号/.test(question)) {
-    const yearMatch = answer.match(/20\d{2}/);
-    const numberMatch = answer.match(/\b1714\b/);
-    if (yearMatch && numberMatch && /考工记/.test(answer)) {
-      return `${yearMatch[0]}年；${numberMatch[0]}；《考工记》`;
-    }
-  }
-
-  return answer;
+/** 通用答案清理：只做格式层处理，不针对任何具体题目改写内容 */
+function normalizeBenchAnswer(_prompt: string, line: string): string {
+  return String(line || "").trim();
 }
 
 /** 轨迹文本里省略带签名的附件链接，只留编号，避免凭证外泄 */
@@ -272,13 +223,12 @@ async function main(): Promise<void> {
     const result = await runAgentLoop(runtime.session, prompt, {
       maxSteps: 6,
       profile: "bench",
-      fixedFallbackAfterFirstTool: shouldFallbackTemporalCount(prompt),
       onStep: (step) => steps.push(step),
     });
 
     const answer = result.ok
       ? plainAnswer(result.answer)
-      : "查不到精确值";
+      : "无法确认";
     const normalizedAnswer = normalizeBenchAnswer(prompt, answer);
     const submittedAnswer = firstLineAnswer(normalizedAnswer);
 
