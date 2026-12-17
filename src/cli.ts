@@ -221,7 +221,7 @@ async function main(): Promise<void> {
 
     const steps: LoopStep[] = [];
     const result = await runAgentLoop(runtime.session, prompt, {
-      maxSteps: 6,
+      maxSteps: 12,
       profile: "bench",
       onStep: (step) => steps.push(step),
     });

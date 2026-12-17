@@ -1,14 +1,25 @@
 import { Tool, ToolResult } from "./types";
-import { multiSearch, rankByRelevance } from "./search";
+import { multiSearch, minRelevanceScore } from "./search";
 
-/** 从首条摘要里抽取带引号的口号/理论名，作为溯源题的第二条检索线索 */
-function extractQuotedPhrase(items: Array<{ title?: string; content?: string }>): string {
-  for (const item of items) {
-    const text = `${item.title || ""} ${item.content || ""}`;
-    const match = text.match(/[“"]([^”"]{8,32})[”"]/);
-    if (match) return match[1].trim();
+/**
+ * 长查询在免费搜索后端容易被拆词错配（中文人名 + 多个限定词反而命中单字百科）。
+ * 自动提炼几条“核心实体”短查询作为兜底，不依赖任何具体题目。
+ */
+function buildSimplifiedQueries(query: string): string[] {
+  const parts = query
+    .replace(/["“”'']/g, " ")
+    .split(/\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const candidates: string[] = [];
+  if (parts.length >= 2) {
+    const longest = [...parts].sort((a, b) => b.length - a.length)[0];
+    candidates.push(parts[0], longest);
+    if (parts.length > 2) candidates.push(parts.slice(0, 2).join(" "));
+  } else if (parts.length === 1 && parts[0].length > 8) {
+    candidates.push(parts[0].slice(0, 4));
   }
-  return "";
+  return Array.from(new Set(candidates.filter((c) => c.length >= 2 && c !== query)));
 }
 
 /** 判断问题是否属于强时效/热门榜单类查询 */
@@ -109,28 +120,34 @@ export const webSearchTool: Tool = {
 
     const result = await multiSearch(query, limit, { days });
 
-    // 溯源题常被相邻话题或二手头衔带偏：补“记者采访本人”和摘要里的原话口号两条检索线索。
-    const originQuestion = /提出者|是谁|谁说的|原创|出处|学历|教育背景/.test(originalQuery);
-    const hasInterviewTerm = /采访|记者|本人/.test(query);
-    if (originQuestion) {
-      const extraQueries: string[] = [];
-      if (!hasInterviewTerm) extraQueries.push(query + " 记者 采访 本人");
-      const quotedPhrase = extractQuotedPhrase(result.items);
-      if (quotedPhrase) extraQueries.push(`"${quotedPhrase}" 提出者 学历`);
-
-      const extras = await Promise.all(extraQueries.map((q) => multiSearch(q, limit, { days })));
-      const seen = new Set(result.items.map((it) => it.url));
-      for (const extra of extras) {
-        for (const item of extra.items) {
+    // 有效性兜底：若所有结果都没达到相关性阈值（多被拆词成单字百科等无关页），
+    // 自动用核心实体短查询再检索一次，把更相关的结果排在前面。
+    const threshold = minRelevanceScore();
+    const bestScore = result.items.reduce((m, it) => Math.max(m, typeof it.score === "number" ? it.score : 0), 0);
+    let simplifiedUsed: string[] = [];
+    if (threshold > 0 && bestScore < threshold) {
+      const simplified = buildSimplifiedQueries(originalQuery);
+      if (simplified.length > 0) {
+        const extras = await Promise.all(simplified.map((q) => multiSearch(q, limit, { days })));
+        const seen = new Set<string>();
+        const merged: typeof result.items = [];
+        for (const extra of extras) {
+          for (const item of extra.items) {
+            if (!seen.has(item.url)) {
+              seen.add(item.url);
+              merged.push(item);
+            }
+          }
+          result.outcomes.push(...extra.outcomes);
+        }
+        for (const item of result.items) {
           if (!seen.has(item.url)) {
             seen.add(item.url);
-            result.items.push(item);
+            merged.push(item);
           }
         }
-        result.outcomes.push(...extra.outcomes);
-      }
-      if (extraQueries.length > 0) {
-        result.items = rankByRelevance(query + " " + extraQueries.join(" "), result.items, limit);
+        result.items = merged.slice(0, Math.max(limit, 5));
+        simplifiedUsed = simplified;
       }
     }
 
@@ -160,6 +177,7 @@ export const webSearchTool: Tool = {
     headParts.push("相关性过滤：" + (minScoreLabel() > 0 ? "已启用" : "已关闭"));
     headParts.push("后端状态：" + status);
     if (days) headParts.push("时效范围：近 " + days + " 天");
+    if (simplifiedUsed.length > 0) headParts.push("自动简化查询：" + simplifiedUsed.join("、"));
     const head = headParts.join("；");
 
     const body = result.items

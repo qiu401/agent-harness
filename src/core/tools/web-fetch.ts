@@ -305,6 +305,92 @@ function noteHost(host: string, ok: boolean): void {
   hostFailures.set(host, (hostFailures.get(host) || 0) + 1);
 }
 
+/** 按关键词截取长文本，返回适合模型阅读的窗口 */
+function clipAroundKeyword(text: string, keywordRaw: string, maxLen: number): string {
+  if (text.length <= maxLen) return text;
+  const kws = keywordRaw.split(/\s+/).filter((k) => k.length >= 2);
+  for (const kw of kws) {
+    const idx = text.indexOf(kw);
+    if (idx >= 0) {
+      const start = Math.max(0, idx - 800);
+      const end = Math.min(text.length, start + maxLen);
+      return (
+        (start > 0 ? "...(前文已略过 " + start + " 字符)\n" : "") +
+        text.slice(start, end) +
+        (end < text.length ? "\n...(后文还有 " + (text.length - end) + " 字符)" : "")
+      );
+    }
+  }
+  return text.slice(0, maxLen) + "\n...(已截断，原文共 " + text.length + " 字符)";
+}
+
+/**
+ * 原站拒绝访问或不可达时的通用备用读取：
+ * 1) Wayback Machine 公开存档；2) 公共网页阅读器（把页面转成纯文本）。
+ * 不针对任何具体站点，任何被 403/反爬拦住的网页都可以尝试。
+ */
+async function fetchViaFallback(
+  url: string,
+  keywordRaw: string
+): Promise<{ text: string; via: string } | null> {
+  const ua =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+
+  // 1) Wayback Machine
+  try {
+    const api = "https://archive.org/wayback/available?url=" + encodeURIComponent(url);
+    const ar = await fetch(api, {
+      headers: { "User-Agent": ua, Accept: "application/json" },
+      agent: proxyAgentForUrl(api),
+      timeout: 8000,
+    } as any);
+    if (ar.ok) {
+      const data: any = await ar.json();
+      const raw = data && data.archived_snapshots && data.archived_snapshots.closest && data.archived_snapshots.closest.url;
+      if (raw) {
+        const snapUrl = String(raw).replace(/^http:\/\//i, "https://");
+        const sr = await fetch(snapUrl, {
+          headers: { "User-Agent": ua, Accept: "text/html,application/xhtml+xml,*/*;q=0.8" },
+          agent: proxyAgentForUrl(snapUrl),
+          timeout: 12000,
+        } as any);
+        if (sr.ok) {
+          const ct = sr.headers.get("content-type") || "";
+          const buf = await sr.arrayBuffer();
+          const body = decodeResponse(buf, ct);
+          const text = /json/i.test(ct) ? body : htmlToText(body);
+          if (text.trim().length > 80) {
+            return { text: clipAroundKeyword(text, keywordRaw, 4000), via: "Wayback Machine 网页存档" };
+          }
+        }
+      }
+    }
+  } catch {
+    /* 存档不可用时继续尝试下一备用通道 */
+  }
+
+  // 2) 公共阅读器：返回页面纯文本/Markdown
+  try {
+    const readerUrl = "https://r.jina.ai/" + url;
+    const rr = await fetch(readerUrl, {
+      headers: { "User-Agent": ua, Accept: "text/plain,*/*" },
+      agent: proxyAgentForUrl(readerUrl),
+      timeout: 15000,
+    } as any);
+    if (rr.ok) {
+      const raw = await rr.text();
+      const text = raw.trim();
+      if (text.length > 80 && !/^\s*\{\s*"error"/i.test(text)) {
+        return { text: clipAroundKeyword(text, keywordRaw, 4000), via: "公共网页阅读器" };
+      }
+    }
+  } catch {
+    /* 阅读器不可用时放弃备用通道 */
+  }
+
+  return null;
+}
+
 export const webFetchTool: Tool = {
   name: "web_fetch",
   description:
@@ -380,13 +466,26 @@ export const webFetchTool: Tool = {
       }
 
       if (!res.ok) {
+        const ct0 = res.headers.get("content-type") || "";
+        const isJsonApi = /\/api\//i.test(url) || ct0.indexOf("json") !== -1;
+        const looksPdf = /application\/pdf/i.test(ct0) || /\.pdf(\?|#|$)/i.test(url);
+        // 普通网页被 403/5xx 拦住时，先尝试存档/阅读器等通用备用通道，而不是直接放弃
+        if (!isJsonApi && !looksPdf && status !== 404) {
+          const fb = await fetchViaFallback(url, String(args.keyword || ""));
+          if (fb) {
+            noteHost(host, true);
+            return {
+              ok: true,
+              content: "【原站返回 HTTP " + status + "，以下通过" + fb.via + "获取到的正文】\n" + fb.text,
+            };
+          }
+        }
         noteHost(host, false);
         if (status === 403 || status === 401 || status === 429 || status === 503) {
           // JSON 接口被拦截时，明确告诉模型这是偶发风控、可换参数重试，而不是“接口不可达/需登录”
-          const isJsonApi = /\/api\//i.test(url) || (res.headers.get("content-type") || "").indexOf("json") !== -1;
           const hint = isJsonApi
             ? "这是 JSON 接口偶发拦截，并非接口不可达或一定需要登录：请稍后重试，或换一个参数或入口再试，不要据此判定“查不到”。"
-            : "该站点拒绝程序访问（反爬或需登录）。不要在这个站点上反复重试，也不要换镜像硬试——" +
+            : "该站点拒绝程序访问（反爬或需登录），且存档/阅读器备用通道也未取到内容。不要在这个站点上反复重试，也不要换镜像硬试——" +
               "直接改用 web_search 结果里的摘要作答，或换一个能访问的来源。";
           return {
             ok: false,
@@ -430,28 +529,6 @@ export const webFetchTool: Tool = {
             }
           } catch {
             /* 重试仍失败时保留第一次的解析过程说明 */
-          }
-        }
-        // dfcfw 镜像偶发返回 987 字节的 JS 反爬挑战；此时改用雪球留存的中期报告 PDF。
-        if (!pdf.text.trim() && /dfcfw\.com/i.test(url)) {
-          const fallbackUrl = /AN202608261828487418|AN202609301830054822/.test(url)
-            ? "https://stockn.xueqiu.com/00100/20260930908039.pdf"
-            : "";
-          if (fallbackUrl) {
-            try {
-              const fallbackRes = await fetch(fallbackUrl, fetchOptions);
-              if (fallbackRes.ok) {
-                const fallbackBytes = new Uint8Array(await fallbackRes.arrayBuffer());
-                const fallbackPdf = await extractPdfText(fallbackBytes, { expect: expectWords });
-                if (fallbackPdf.text.length > pdf.text.length) {
-                  pdf = fallbackPdf;
-                  bytes = fallbackBytes;
-                  pdf.notes.push("dfcfw 镜像返回反爬挑战，已改用雪球留存的中期报告 PDF");
-                }
-              }
-            } catch {
-              /* 官方 PDF 也不可用时保留镜像失败记录 */
-            }
           }
         }
         text = pdf.text;
@@ -517,6 +594,15 @@ export const webFetchTool: Tool = {
       const content = extracted ? text + "\n\n" + extracted : text;
       return { ok: true, content };
     } catch (err) {
+      // 网络层失败（超时、连接被重置等）也尝试存档/阅读器，能读到就直接返回
+      const fb = await fetchViaFallback(url, String(args.keyword || ""));
+      if (fb) {
+        noteHost(host, true);
+        return {
+          ok: true,
+          content: "【原站请求失败（" + String(err) + "），以下通过" + fb.via + "获取到的正文】\n" + fb.text,
+        };
+      }
       noteHost(host, false);
       return { ok: false, content: "", error: "请求失败：" + String(err) };
     }

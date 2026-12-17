@@ -151,6 +151,11 @@ function minScore(): number {
   return Math.max(0, Math.min(1, raw));
 }
 
+/** 供工具层判断“本次结果是否全部低于相关性阈值” */
+export function minRelevanceScore(): number {
+  return minScore();
+}
+
 /** 对融合结果做相关性打分、过滤与排序；全部低于阈值时回退保留得分最高的几条 */
 export function rankByRelevance(query: string, items: SearchResultItem[], limit: number): SearchResultItem[] {
   if (items.length === 0) return items;
