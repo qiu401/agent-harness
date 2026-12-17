@@ -1,5 +1,5 @@
 import { Tool, ToolResult } from "./types";
-import { multiSearch, minRelevanceScore } from "./search";
+import { multiSearch, minRelevanceScore, rankByRelevance } from "./search";
 
 /**
  * 长查询在免费搜索后端容易被拆词错配（中文人名 + 多个限定词反而命中单字百科）。
@@ -34,10 +34,10 @@ function extractEntities(query: string): string[] {
 }
 
 const PLATFORM_HINTS = [
-  { label: "知乎", test: /知乎|zhihu/i, domain: "zhihu.com" },
-  { label: "微博", test: /微博|weibo/i, domain: "weibo.com" },
-  { label: "抖音", test: /抖音|douyin/i, domain: "douyin.com" },
-  { label: "YouTube", test: /youtube|油管/i, domain: "youtube.com" },
+  { label: "知乎", test: /知乎|zhihu/i, domain: "zhihu.com", contentPath: "question" },
+  { label: "微博", test: /微博|weibo/i, domain: "weibo.com", contentPath: "status" },
+  { label: "抖音", test: /抖音|douyin/i, domain: "douyin.com", contentPath: "video" },
+  { label: "YouTube", test: /youtube|油管/i, domain: "youtube.com", contentPath: "watch" },
 ];
 
 /** 社交平台主页/榜单题：先用“精确昵称 + 平台站点”检索，再用通用短词兜底。 */
@@ -58,6 +58,7 @@ function buildEntityQueries(query: string): string[] {
     }
     for (const p of platforms) {
       out.push(`site:${p.domain} "${entity}"`);
+      out.push(`site:${p.domain}/${p.contentPath} "${entity}"`);
       out.push(`"${entity}" ${p.label} ${intent}`.trim());
     }
   }
@@ -167,11 +168,12 @@ export const webSearchTool: Tool = {
     const threshold = minRelevanceScore();
     const bestScore = result.items.reduce((m, it) => Math.max(m, typeof it.score === "number" ? it.score : 0), 0);
     let simplifiedUsed: string[] = [];
-    if (threshold > 0 && bestScore < threshold) {
-      const entityQueries = buildEntityQueries(originalQuery);
-      const simplified = entityQueries.length > 0 ? entityQueries : buildSimplifiedQueries(originalQuery);
-      if (simplified.length > 0) {
-        const extras = await Promise.all(simplified.map((q) => multiSearch(q, limit, { days })));
+    // 含明确昵称/频道名的社交题：无论主检索看起来是否过线，都补一轮精确站点检索；
+    // 其余普通问题只在主检索全部低于阈值时，才缩短为核心实体词兜底。
+    const entityQueries = buildEntityQueries(originalQuery);
+    const fallbackQueries = entityQueries.length > 0 ? entityQueries : threshold > 0 && bestScore < threshold ? buildSimplifiedQueries(originalQuery) : [];
+    if (fallbackQueries.length > 0) {
+      const extras = await Promise.all(fallbackQueries.map((q) => multiSearch(q, limit, { days })));
         const seen = new Set<string>();
         const merged: typeof result.items = [];
         for (const extra of extras) {
@@ -189,9 +191,8 @@ export const webSearchTool: Tool = {
             merged.push(item);
           }
         }
-        result.items = merged.slice(0, Math.max(limit, 5));
-        simplifiedUsed = simplified;
-      }
+        result.items = rankByRelevance(originalQuery, merged, Math.max(limit, 5));
+        simplifiedUsed = fallbackQueries;
     }
 
     if (result.outcomes.length === 0) {
