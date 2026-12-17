@@ -1,8 +1,12 @@
 import fetch, { Response as FetchResponse } from "node-fetch";
+import dns from "dns";
 import { Tool, ToolResult } from "./types";
 import { extractPdfText } from "../pdf/extract";
 import { proxyAgentForUrl } from "../proxy";
 import { decodeEntities } from "./search/html-util";
+
+// 部分云主机的 DNS 顺序会把不可用的 IPv6 排前面；Node 22 默认 verbatim 会先试 IPv6，直接挂到超时。
+dns.setDefaultResultOrder("ipv4first");
 
 /**
  * 有些站点对搜索页/列表页先返回“请点击继续”的过渡页（429/403），表单里是几个 hidden 字段
@@ -200,12 +204,13 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
   if (!res.ok && (res.status === 403 || res.status === 429 || res.status === 451 || res.status === 503)) {
     // 不少站点的 WAF 会专门拦截伪装成完整 Chrome 的机房请求，换极简 UA 反而能过；
     const trySimple = async (extra?: any) => {
+      const eff = extra ? { ...extra } : {};
       try {
-        let simple: any = await attempt({ headers: simpleHeaders, ...quick, ...(extra || {}) });
+        let simple: any = await attempt({ ...eff, headers: simpleHeaders, ...quick });
         if (simple.ok) return simple;
         if (simple.status === 429 || simple.status === 403) {
           const html = await simple.text();
-          const continued = await followContinueForm(url, html, options, extra).catch(() => null);
+          const continued = await followContinueForm(url, html, options, eff).catch(() => null);
           if (continued) return continued;
           simple = new FetchResponse(html, {
             status: simple.status,
