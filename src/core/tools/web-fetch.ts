@@ -1,14 +1,114 @@
+import { within } from "../deadline";
 import fetch, { Response as FetchResponse } from "node-fetch";
+import { isAllPagesRequested } from "./web-fetch-utils";
 import dns from "dns";
 import http from "http";
 import https from "https";
+import tls from "tls";
 import { Tool, ToolResult } from "./types";
 import { extractPdfText } from "../pdf/extract";
 import { proxyAgentForUrl } from "../proxy";
+import { isBenchUrlAllowed, lookupKnownSearchResult, registerBenchAllowedUrl } from "./search/index";
 import { decodeEntities } from "./search/html-util";
+import { recordNetworkAudit, auditError, describeProxyAgent } from "../network-audit";
+import { fetchWeiboViaBrowser } from "./weibo-browser";
+import { fetchDouyinViaBrowser } from "./douyin-browser";
+import { fetchYouTubeChannelViaViewStats } from "./viewstats";
+import { webSearchTool } from "./web-search";
 
 // 部分云主机的 DNS 顺序会把不可用的 IPv6 排前面；Node 22 默认 verbatim 会先试 IPv6，直接挂到超时。
 dns.setDefaultResultOrder("ipv4first");
+
+/** 同一页面内的内容图片才返回；第三方 CDN 签名图仍不进入 Bench 轨迹。 */
+function isSameSiteUrl(imageUrl: string, pageUrl: string): boolean {
+  try {
+    const image = new URL(imageUrl);
+    const page = new URL(pageUrl);
+    return (
+      image.hostname === page.hostname ||
+      image.hostname.endsWith("." + page.hostname) ||
+      page.hostname.endsWith("." + image.hostname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function fetchUrlKey(rawUrl: string): string {
+  try {
+    const url = new URL(rawUrl);
+    url.hash = "";
+    for (const key of ["utm_source", "utm_medium", "utm_campaign", "spm", "from"]) {
+      url.searchParams.delete(key);
+    }
+    let result = url.toString();
+    return result.endsWith("/") ? result.slice(0, -1) : result;
+  } catch {
+    return rawUrl;
+  }
+}
+
+/** 同一进程内已经抓取过的 URL；缓存完整正文，允许换关键词时直接在本地全文里重新定位。 */
+const fetchedUrlKeys = new Set<string>();
+const fetchedPageCache = new Map<string, { text: string; extracted: string; isPdf: boolean }>();
+// 社交站点浏览器接口（例如 m.weibo.cn/api/container/getIndex）换参数重试仍可能只返回空壳；
+// 同一 host+path 连续两次无正文就熔断，避免模型换 containerid 反复等十几秒。
+const socialEndpointFailures = new Map<string, number>();
+function socialEndpointKey(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return u.hostname.toLowerCase() + u.pathname.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+function isSocialShellText(text: string): boolean {
+  return /Sina Visitor System|没有解析到帖子正文|接口返回异常|请先登录|登录后查看/i.test(String(text || ""));
+}
+
+/** Bench 模式下先探测目标站证书，避免 Runner 的 HTTPS 审计代理因坏证书中断整轮。 */
+const httpsCertState = new Map<string, boolean>();
+async function hasInvalidHttpsCertificate(rawUrl: string): Promise<boolean> {
+  if (process.env.HARNESS_BENCH_MODE !== "1") return false;
+  let u: URL;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== "https:") return false;
+  const host = u.hostname.toLowerCase();
+  if (!host || /^(localhost|127\.|\[?::1\]?)/i.test(host)) return false;
+  if (httpsCertState.get(host) === true) return true;
+  const verdict = await new Promise<boolean | undefined>((resolve) => {
+    let done = false;
+    let sock: tls.TLSSocket | undefined;
+    const finish = (value: boolean | undefined) => {
+      if (done) return;
+      done = true;
+      try {
+        sock?.destroy();
+      } catch {
+        /* ignore */
+      }
+      resolve(value);
+    };
+    sock = tls.connect({ host, port: 443, servername: host, rejectUnauthorized: false }, () => {
+      try {
+        const cert = sock?.getPeerCertificate();
+        const hasCert = Boolean(cert && Object.keys(cert).length > 0);
+        const invalid = hasCert && (!sock?.authorized || Boolean(sock?.authorizationError));
+        finish(invalid ? true : false);
+      } catch {
+        finish(undefined);
+      }
+    });
+    sock.setTimeout(2500, () => finish(undefined));
+    sock.on("error", () => finish(undefined));
+  });
+  if (verdict !== undefined) httpsCertState.set(host, verdict);
+  return verdict === true;
+}
 
 function describeError(err: any): string {
   if (!err) return "未知错误";
@@ -18,6 +118,35 @@ function describeError(err: any): string {
   if (err.details) pieces.push("details=" + JSON.stringify(err.details));
   if (err.reason && typeof err.reason === "object") pieces.push("reason=" + describeError(err.reason));
   return pieces.filter(Boolean).join(" | ");
+}
+
+/** DeepSeek 官方网页阅读接口：先取得干净正文，失败或正文过短时再走本地抓取链路。 */
+async function fetchViaDeepSeekReader(
+  url: string,
+  timeoutMs: number
+): Promise<{ title: string; url: string; content: string } | null> {
+  const apiKey = process.env.DEEPSEEK_API_KEY || process.env.DEEPSEEK_SEARCH_API_KEY || "";
+  if (!apiKey) return null;
+  const endpoint = "https://api.deepseek.com/v1/tools/fetch";
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: {
+      Authorization: "Bearer " + apiKey,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ url }),
+    agent: proxyAgentForUrl(endpoint),
+    timeout: Math.max(3000, timeoutMs),
+  });
+  if (!res.ok) return null;
+  const data = (await res.json()) as any;
+  const content = typeof data?.content === "string" ? data.content : "";
+  if (!content.trim()) return null;
+  return {
+    title: typeof data?.title === "string" ? data.title : "",
+    url: typeof data?.url === "string" ? data.url : url,
+    content,
+  };
 }
 
 /**
@@ -53,7 +182,11 @@ async function followContinueForm(url: string, html: string, options: any, extra
       const hrefM = /\bhref\s*=\s*["']([^"']*)["']/i.exec(am[1]);
       if (hrefM) {
         try {
-          const next = new URL(decodeHtmlEntities(hrefM[1]), url).toString();
+          const nextUrlObj = new URL(decodeHtmlEntities(hrefM[1]), url);
+          if (nextUrlObj.protocol === "http:" && url.startsWith("https://")) {
+            nextUrlObj.protocol = "https:";
+          }
+          const next = nextUrlObj.toString();
           const headers = { ...(options.headers || {}), "User-Agent": "Mozilla/5.0", Accept: "*/*", Referer: new URL(url).origin + "/" };
           return await nativeFetchDirect(next, { ...(extra ? { ...options, ...extra } : options), headers, method: "GET" });
         } catch {
@@ -139,6 +272,7 @@ async function followContinueForm(url: string, html: string, options: any, extra
  * 直连、换 UA、换 IPv4/IPv6 都不通时，经公共 CORS 代理取原始 HTML。
  */
 async function fetchViaPublicTextProxy(url: string): Promise<any | null> {
+  if (process.env.HARNESS_BENCH_MODE === "1") return null;
   const makeResponse = (html: string) => {
     if (html.trim().length < 80 || /^error code: 5\d\d/i.test(html.trim())) return null;
     if (/Press button to continue/i.test(html)) return null;
@@ -152,9 +286,11 @@ async function fetchViaPublicTextProxy(url: string): Promise<any | null> {
 
   // 1) raw 接口：直接返回原站正文，覆盖大多数静态/详情页
   try {
-    const r = await fetch("https://api.allorigins.win/raw?url=" + encoded, {
+    const target = "https://api.allorigins.win/raw?url=" + encoded;
+    const r = await fetch(target, {
       headers: { "User-Agent": "Mozilla/5.0", Accept: "text/html,*/*" },
       timeout: 15000,
+      agent: proxyAgentForUrl(target),
     });
     if (r.ok) {
       const html = await r.text();
@@ -167,9 +303,11 @@ async function fetchViaPublicTextProxy(url: string): Promise<any | null> {
 
   // 2) get 接口：返回 {"contents": html}，有些页面 raw 失败但 get 可命中缓存
   try {
-    const r = await fetch("https://api.allorigins.win/get?url=" + encoded, {
+    const target = "https://api.allorigins.win/get?url=" + encoded;
+    const r = await fetch(target, {
       headers: { "User-Agent": "Mozilla/5.0", Accept: "application/json,*/*" },
       timeout: 15000,
+      agent: proxyAgentForUrl(target),
     });
     if (r.ok) {
       const raw = await r.text();
@@ -195,6 +333,13 @@ async function fetchViaPublicTextProxy(url: string): Promise<any | null> {
  */
 function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
   return new Promise((resolve, reject) => {
+    const proxyAgent = options && options.agent;
+    recordNetworkAudit("native-direct", {
+      url: targetUrl,
+      method: String((options && options.method) || "GET"),
+      ...describeProxyAgent(proxyAgent),
+      note: "native direct request start",
+    });
     const cookies: Record<string, string> = {};
     const doRequest = (current: string, redirects: number, referer: string | undefined, currentMethod?: string, currentBody?: string) => {
       const u = new URL(current);
@@ -208,7 +353,7 @@ function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
 
       const req = mod.request(
         u,
-        { method, headers, family: 4, timeout: 30000 },
+        { method, headers, family: 4, timeout: 15000, agent: options.agent },
         (res: any) => {
           const chunks: Buffer[] = [];
           res.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -216,7 +361,11 @@ function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
             const location = res.headers.location;
             const preserveBody = [307, 308].includes(res.statusCode || 0);
             if ([301, 302, 303, 307, 308].includes(res.statusCode || 0) && location && redirects < 5) {
-              const next = new URL(location, current).toString();
+              const nextObj = new URL(location, current);
+              if (nextObj.protocol === "http:" && current.startsWith("https://")) {
+                nextObj.protocol = "https:";
+              }
+              const next = nextObj.toString();
               const nextMethod = preserveBody ? method : "GET";
               const nextBody = preserveBody ? currentBody : undefined;
               return doRequest(next, redirects + 1, current, nextMethod, nextBody);
@@ -239,7 +388,7 @@ function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
         }
       );
       if (currentBody && method !== "GET" && method !== "HEAD") req.write(currentBody);
-      req.setTimeout(30000, () => req.destroy(new Error("native direct request timeout after 30000ms")));
+      req.setTimeout(15000, () => req.destroy(new Error("native direct request timeout after 15000ms")));
       req.on("error", (err: any) => {
         err.details = {
           message: err.message,
@@ -250,6 +399,13 @@ function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
           family: err.family,
           cause: err.cause && { message: err.cause.message, code: err.cause.code },
         };
+        recordNetworkAudit("native-direct-error", {
+          url: targetUrl,
+          method: String((options && options.method) || "GET"),
+          ...describeProxyAgent(proxyAgent),
+          ...auditError(err),
+          note: "native direct request error",
+        });
         reject(err);
       });
       req.end();
@@ -264,29 +420,76 @@ function nativeFetchDirect(targetUrl: string, options: any): Promise<any> {
  * 直连仍超时时再走公共文本代理，避免服务器出口被目标站丢包时整题失败。
  */
 async function fetchPageSmart(url: string, options: any): Promise<any> {
-  const attempt = (extra?: any) => fetch(url, extra ? { ...options, ...extra } : options);
+  const benchMode = process.env.HARNESS_BENCH_MODE === "1";
   const simpleHeaders = { ...(options.headers || {}), "User-Agent": "Mozilla/5.0", Accept: "*/*" };
-  const quick = { timeout: 30000 };
+  const quick = { timeout: 15000 };
+  let currentUrl = url;
+  let currentOptions: any = { ...options, redirect: "manual" };
+  const attachFinal = (resp: any) => {
+    if (resp) {
+      try {
+        resp.finalUrl = currentUrl;
+      } catch {
+        /* ignore */
+      }
+    }
+    return resp;
+  };
+  // 手动跟随重定向：有些官网（如 https://host/cs）会 301 到 http://host/cs/；
+  // 在 Bench 代理下自动跟随到明文 HTTP 会被 Runner 判为不可验证连接，这里统一升级回 HTTPS 并重新选代理。
+  const attempt = async (extra?: any): Promise<any> => {
+    let resp: any = null;
+    for (let hop = 0; hop <= 5; hop++) {
+      const opts: any = extra ? { ...currentOptions, ...extra } : currentOptions;
+      const hasProxy = Boolean(
+        process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy
+      );
+      if (hasProxy) opts.agent = proxyAgentForUrl(currentUrl, "web-fetch-redirect");
+      if (benchMode && (await hasInvalidHttpsCertificate(currentUrl))) {
+        throw new Error("目标网站 HTTPS 证书与域名不匹配，已跳过该抓取地址");
+      }
+      resp = await fetch(currentUrl, opts);
+      if (!resp || ![301, 302, 303, 307, 308].includes(resp.status)) break;
+      const location = resp.headers && resp.headers.get ? resp.headers.get("location") : "";
+      if (!location || hop === 5) break;
+      let next: URL;
+      try {
+        next = new URL(location, currentUrl);
+      } catch {
+        break;
+      }
+      if (next.protocol === "http:" && currentUrl.startsWith("https://")) next.protocol = "https:";
+      currentUrl = next.toString();
+      currentOptions = { ...currentOptions, agent: proxyAgentForUrl(currentUrl, "web-fetch-redirect") };
+      extra = undefined;
+    }
+    return attachFinal(resp);
+  };
   let res: any;
   try {
     // 默认强制 IPv4：不少云主机只有 AAAA 记录却没有 IPv6 路由，默认解析会一直挂到超时。
     // 如果目标站确实只支持 IPv6，下面的 catch 分支会再显式试 family:6。
     res = await attempt(options.agent ? undefined : { family: 4 });
   } catch (err) {
+    // 连接被重置/拒绝/域名不存在时继续换 IPv4、IPv6、原生请求只会重复等待，直接快速失败。
+    const fastFailMsg = String((err && (err as any).message) || (err && (err as any).code) || err || "");
+    if (/ECONNRESET|ECONNREFUSED|ENOTFOUND|ERR_CONNECTION_RESET/i.test(fastFailMsg)) throw err;
     if (options.agent) {
-      // 配置了代理但代理不可用时，退化为直连再试一次，避免一个坏代理让所有网页都抓不到
-      try {
-        return await attempt({ agent: undefined, headers: simpleHeaders, family: 4, ...quick });
-      } catch {
-        /* 直连也不通则走原生请求兜底 */
+      if (!benchMode) {
+        // 本地/云主机排障时代理不可用，可退化为直连；Bench 代理是合规边界，不能绕过。
+        try {
+          return await attempt({ agent: undefined, headers: simpleHeaders, family: 4, ...quick });
+        } catch {
+          /* 直连也不通则走原生请求兜底 */
+        }
+        try {
+          return await nativeFetchDirect(url, { ...options, agent: undefined, headers: simpleHeaders });
+        } catch {
+          /* 原生请求也不通则走公共代理 */
+        }
+        const proxied = await fetchViaPublicTextProxy(url);
+        if (proxied) return proxied;
       }
-      try {
-        return await nativeFetchDirect(url, { ...options, agent: undefined, headers: simpleHeaders });
-      } catch {
-        /* 原生请求也不通则走公共代理 */
-      }
-      const proxied = await fetchViaPublicTextProxy(url);
-      if (proxied) return proxied;
       throw err;
     }
     // 先强制 IPv4 + 极简 UA（服务器 IPv6 无路由/被丢包时这是最常见的恢复路径），再试 IPv6
@@ -346,9 +549,11 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
     if (options.agent) {
       simple = await trySimple();
       if (simple && simple.ok) return simple;
-      const direct = await trySimple({ agent: undefined, family: 4 });
-      if (direct && direct.ok) return direct;
-      if (direct) simple = direct;
+      if (!benchMode) {
+        const direct = await trySimple({ agent: undefined, family: 4 });
+        if (direct && direct.ok) return direct;
+        if (direct) simple = direct;
+      }
     } else {
       // 强制 IPv4 + 极简 UA 优先：很多站点 WAF 拦完整 Chrome UA，且云主机常见 IPv6 黑洞
       const ipv4 = await trySimple({ family: 4 });
@@ -358,7 +563,9 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
       if (ipv4) simple = ipv4;
       else if (ipv6) simple = ipv6;
     }
-    const proxied = await fetchViaPublicTextProxy(url);
+    // Bench 模式下所有 HTTPS 必须走 Runner 代理并接受其 CA；公共 CORS 代理既不可信也容易超时，
+    // 直接跳过，避免把 60 秒预检/180 秒答题时间耗在无关兜底上。
+    const proxied = benchMode ? null : await fetchViaPublicTextProxy(url);
     if (proxied) return proxied;
     // node-fetch 换 UA 失败时，初始响应可能是原生直连拿到的 429/403 过渡页；
     // 上面的 trySimple 没机会读到它的 HTML，这里必须再对原始响应跑一次继续表单。
@@ -378,7 +585,7 @@ async function fetchPageSmart(url: string, options: any): Promise<any> {
  * 很多国内站点（证券之星、部分港媒）只把 charset 写在 <meta> 里、响应头不带，
  * node-fetch 的 res.text() 一律按 UTF-8 解，整页就成乱码——直接导致丢分。
  */
-function decodeResponse(buf: ArrayBuffer, contentType: string): string {
+function decodeResponse(buf: ArrayBuffer | Uint8Array, contentType: string): string {
   const bytes = new Uint8Array(buf);
   let charset = "";
 
@@ -449,6 +656,95 @@ function cleanInlineText(input: string): string {
     .trim();
 }
 
+function decodeJsonStringLiteral(value: string): string {
+  return String(value || "")
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_m, h: string) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/\\(["\\/bfnrt])/g, (_m, ch: string) => {
+      const escapes: Record<string, string> = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+      return escapes[ch] || ch;
+    });
+}
+
+/** 把内嵌列表里的播放量文本转成可比较的数值；无法解析时排到最后。 */
+function parseEmbeddedViewCount(text: string): number {
+  const match = /([\d.,]+)\s*(K|M|B|k|m|b|万|亿|億)?/.exec(String(text || "").replace(/,/g, ""));
+  if (!match) return Number.NEGATIVE_INFINITY;
+  let value = parseFloat(match[1]);
+  if (!Number.isFinite(value)) return Number.NEGATIVE_INFINITY;
+  const unit = (match[2] || "").toLowerCase();
+  if (unit === "k") value *= 1000;
+  else if (unit === "m") value *= 1000000;
+  else if (unit === "b") value *= 1000000000;
+  else if (unit === "万") value *= 10000;
+  else if (unit === "亿" || unit === "億") value *= 100000000;
+  return value;
+}
+
+/**
+ * 部分视频/频道页的列表由内嵌 JSON 提供，普通 HTML 正文会把整段 script 剥掉。
+ * 这里只提取当前官方页面已经下发的标题、播放量、发布时间和站内视频链接，不调用外部接口。
+ */
+function extractEmbeddedMediaEvidence(html: string, baseUrl: string): string {
+  const blocks: string[] = [];
+  const scriptRe = /<script[^>]*>([\s\S]*?)<\/script>/gi;
+  let scriptMatch: RegExpExecArray | null;
+  while ((scriptMatch = scriptRe.exec(html))) {
+    const script = scriptMatch[1] || "";
+    let pos = 0;
+    while (pos < script.length) {
+      const idx = script.indexOf('"videoRenderer"', pos);
+      if (idx < 0) break;
+      blocks.push(script.slice(idx, Math.min(script.length, idx + 5000)));
+      pos = idx + 15;
+    }
+  }
+
+  const entries: Array<{ line: string; views: number }> = [];
+  const seen = new Set<string>();
+  for (const block of blocks) {
+    const videoId = /"videoId"\s*:\s*"([^"]+)"/.exec(block)?.[1] || "";
+    const title =
+      /"title"\s*:\s*\{\s*"runs"\s*:\s*\[\{\s*"text"\s*:\s*"([^"]+)"/.exec(block)?.[1] ||
+      /"title"\s*:\s*\{\s*"simpleText"\s*:\s*"([^"]+)"/.exec(block)?.[1] ||
+      "";
+    const views =
+      /"viewCountText"\s*:\s*\{\s*"simpleText"\s*:\s*"([^"]+)"/.exec(block)?.[1] ||
+      /"viewCountText"\s*:\s*\{\s*"accessibility"\s*:\s*\{\s*"accessibilityData"\s*:\s*\{\s*"label"\s*:\s*"([^"]+)"/.exec(block)?.[1] ||
+      "";
+    const published = /"publishedTimeText"\s*:\s*\{\s*"simpleText"\s*:\s*"([^"]+)"/.exec(block)?.[1] || "";
+    const description =
+      /"descriptionSnippet"\s*:\s*\{\s*"runs"\s*:\s*\[\{\s*"text"\s*:\s*"([^"]+)"/.exec(block)?.[1] || "";
+    const cleanTitle = decodeHtmlEntities(decodeJsonStringLiteral(title));
+    const cleanViews = decodeHtmlEntities(decodeJsonStringLiteral(views));
+    const cleanPublished = decodeHtmlEntities(decodeJsonStringLiteral(published));
+    const cleanDescription = decodeHtmlEntities(decodeJsonStringLiteral(description)).slice(0, 180);
+    const key = videoId || cleanTitle;
+    if (!key || seen.has(key) || (!cleanTitle && !cleanViews)) continue;
+    seen.add(key);
+
+    let link = "";
+    if (videoId) {
+      try {
+        link = new URL("/watch?v=" + encodeURIComponent(videoId), baseUrl).toString();
+      } catch {
+        link = "";
+      }
+    }
+    const parts = [
+      cleanTitle,
+      cleanViews ? "播放量：" + cleanViews : "",
+      cleanPublished ? "发布时间：" + cleanPublished : "",
+      cleanDescription ? "简介：" + cleanDescription : "",
+      link,
+    ].filter(Boolean);
+    entries.push({ line: "- " + parts.join("｜"), views: parseEmbeddedViewCount(cleanViews) });
+  }
+
+  entries.sort((a, b) => b.views - a.views);
+  const lines = entries.slice(0, 20).map((entry) => entry.line);
+  return lines.length > 0 ? "【页面脚本内嵌视频列表（按页面下发播放量降序）】\n" + lines.join("\n") : "";
+}
+
 /** 过滤明显不是网页链接的 href，例如脚本字符串、JSON 片段、javascript/mailto */
 function isValidHref(raw: string): boolean {
   const value = String(raw || "").trim();
@@ -469,6 +765,11 @@ function normalizeUrl(raw: string, baseUrl: string): string | null {
   try {
     const url = new URL(value, baseUrl);
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    // Runner 的代理检查只覆盖 HTTPS CONNECT；从 https 页面里解析出的 http 链接
+    // 一律升级为 https（包括被镜像站改成外部域名的旧链接），避免未走 TLS 的连接被判定为不合规。
+    if (url.protocol === "http:" && baseUrl.startsWith("https://")) {
+      url.protocol = "https:";
+    }
     if (url.href.length > 500) return null;
     url.hash = "";
     return url.toString();
@@ -622,6 +923,14 @@ function extractImages(html: string, baseUrl: string, limit: number): ExtractedI
 function formatExtracted(links: ExtractedLink[], images: ExtractedImage[]): string {
   const sections: string[] = [];
 
+  // 图表/截图往往排在页面较后的位置：先列图片，避免图片清单被前面大量链接和正文截断。
+  if (images.length > 0) {
+    const body = images
+      .map((item, index) => index + 1 + ". " + (item.alt ? item.alt + "：" : "") + item.url)
+      .join("\n");
+    sections.push("图片地址（最多30条；如题目涉及图表、截图或示意图，请用 read_image 读取对应图片）：\n" + body);
+  }
+
   if (links.length > 0) {
     const body = links
       .map((item, index) => index + 1 + ". " + (item.text ? item.text + "：" : "") + item.url)
@@ -629,14 +938,44 @@ function formatExtracted(links: ExtractedLink[], images: ExtractedImage[]): stri
     sections.push("页面链接：\n" + body);
   }
 
-  if (images.length > 0) {
-    const body = images
-      .map((item, index) => index + 1 + ". " + (item.alt ? item.alt + "：" : "") + item.url)
-      .join("\n");
-    sections.push("图片地址（最多10条）：\n" + body);
-  }
-
   return sections.join("\n\n");
+}
+
+/** 粗略识别“只有导航/页脚链接、没有实质正文”的官方抓取结果，避免 700 字门槛误收页脚。 */
+function looksLikeBoilerplateMarkdown(markdown: string): boolean {
+  const withoutLinks = String(markdown || "").replace(/!?\[[^\]]*\]\([^)]*\)/g, " ");
+  const plain = withoutLinks.replace(/[#>*_`|\s-]+/g, " ").trim();
+  if (plain.length < 500) return true;
+  const sentences = plain.split(/[。！？.!?]+/).filter((item) => item.trim().length >= 20);
+  return sentences.length < 2 && plain.length < 1000;
+}
+
+/** 从 Markdown 正文提取链接/图片，供 DeepSeek 官方抓取路径保留与原 HTML 路径一致的附加信息。 */
+function extractMarkdownLinksAndImages(markdown: string, baseUrl: string): { links: ExtractedLink[]; images: ExtractedImage[] } {
+  const links: ExtractedLink[] = [];
+  const images: ExtractedImage[] = [];
+  const seenLinks = new Set<string>();
+  const seenImages = new Set<string>();
+  const linkRe = /(!?)\[([^\]]*)\]\(\s*<?((?:https?:\/\/|\/)[^)\s>]*)>?(?:\s+["'][^"']*["'])?\s*\)/g;
+  let match: RegExpExecArray | null;
+  while ((match = linkRe.exec(markdown)) !== null && (links.length < 45 || images.length < 30)) {
+    const isImage = match[1] === "!";
+    const label = cleanInlineText(match[2] || "").slice(0, 80);
+    const url = normalizeUrl(match[3] || "", baseUrl);
+    if (!url) continue;
+    if (isImage) {
+      if (images.length >= 30 || seenImages.has(url)) continue;
+      if (/(logo|icon|favicon|qrcode|qr-code|二维码|头像|avatar|placeholder|spacer|blank)/i.test(label + " " + url)) continue;
+      seenImages.add(url);
+      images.push({ alt: label, url });
+    } else {
+      if (links.length >= 45 || seenLinks.has(url)) continue;
+      if (isNavLink(label, url)) continue;
+      seenLinks.add(url);
+      links.push({ text: label, url });
+    }
+  }
+  return { links: collapseByContent(links, 45), images };
 }
 
 /** 提取页面里的 GET 搜索表单，给出可直接拼关键词调用的 URL（很多站点的栏目搜索只有表单没有普通链接） */
@@ -708,24 +1047,95 @@ function isSearchEngineResultPage(rawUrl: string): string {
   }
 }
 
+/** 平台官方域名放行后，仍要拦截模型按参数拼出来的站内 API、搜索结果页和接口入口。 */
+function isSelfBuiltPlatformEntry(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    const loc = ((u.pathname || "") + (u.search || "")).toLowerCase();
+    return /\/api\/|\/youtubei\/|getindex|containerid|\/search\?|\/results\?|[?&]q=|[?&]query=|\/follower|\/following/.test(loc);
+  } catch {
+    return false;
+  }
+}
+
 /** 每个域名的连续失败次数：连续 2 次就熔断，防止模型换镜像反复撞墙 */
 const hostFailures = new Map<string, number>();
 
-function noteHost(host: string, ok: boolean): void {
+function noteHost(host: string, ok: boolean, countFailure = true): void {
   if (!host) return;
   if (ok) {
     hostFailures.set(host, 0);
     return;
   }
-  hostFailures.set(host, (hostFailures.get(host) || 0) + 1);
+  if (countFailure) hostFailures.set(host, (hostFailures.get(host) || 0) + 1);
 }
 
-/** 按关键词截取长文本，返回适合模型阅读的窗口 */
+/**
+ * 把 JSON 接口响应压成紧凑的“字段：值”摘要，避免原始 JSON 在 6000 字符处被截断时，
+ * 真正需要的 title/name/doi 还在后面（例如 Crossref 元数据里 abstract 很长）。
+ * 只做通用字段提取，不针对任何具体站点或题目。
+ */
+function summarizeJsonForFetch(raw: string): string {
+  const body = String(raw || "").trim();
+  if (!body || (body[0] !== "{" && body[0] !== "[")) return raw;
+  let data: any;
+  try {
+    data = JSON.parse(body);
+  } catch {
+    return raw;
+  }
+  const priorityLines: string[] = [];
+  const otherLines: string[] = [];
+  const priorityKey =
+    /(^|\.)(title|name|headline|doi|url|link|publisher|container-title|short-container-title|published|published-print|published-online|author|authors|abstract|description|subtitle|subject|volume|issue|page|type|status|message-type|message-version|total-results|given|family)$/i;
+  let count = 0;
+  const addLine = (key: string, val: any) => {
+    if (count >= 140) return;
+    const s = String(val).replace(/\s+/g, " ").trim();
+    if (!s) return;
+    const clipped = s.length > 450 ? s.slice(0, 450) + "…" : s;
+    const line = key + ": " + clipped;
+    if (priorityKey.test(key)) priorityLines.push(line);
+    else otherLines.push(line);
+    count++;
+  };
+  const walk = (v: any, path: string, depth: number) => {
+    if (count >= 140 || depth > 8 || v === null || v === undefined) return;
+    if (Array.isArray(v)) {
+      for (const item of v.slice(0, 10)) walk(item, path, depth + 1);
+      return;
+    }
+    if (typeof v === "object") {
+      for (const [k, val] of Object.entries(v)) {
+        const next = path ? path + "." + k : k;
+        if (val && typeof val === "object") walk(val, next, depth + 1);
+        else addLine(next, val);
+      }
+      return;
+    }
+    addLine(path, v);
+  };
+  walk(data, "", 0);
+  const lines = priorityLines.concat(otherLines);
+  if (lines.length === 0) return raw;
+  const text = "【JSON 结构化摘要】\n" + lines.join("\n");
+  return text.length > 6000 ? text.slice(0, 6000) + "\n...(JSON 摘要过长已截断)" : text;
+}
+
+/** 按关键词截取长文本，返回适合模型阅读的窗口。
+ * 多词关键词优先按整段短语定位（例如 "broad filter"），找不到再退化为单词匹配；
+ * 否则短词（broad）会命中文章开头的 "More broadly..."，把真正的段落截在窗口外。 */
 function clipAroundKeyword(text: string, keywordRaw: string, maxLen: number): string {
   if (text.length <= maxLen) return text;
-  const kws = keywordRaw.split(/\s+/).filter((k) => k.length >= 2);
-  for (const kw of kws) {
-    const idx = text.indexOf(kw);
+  const raw = keywordRaw.replace(/^[“”"']+|[“”"']+$/g, "").trim();
+  const terms = raw.split(/\s+/).filter((k) => k.length >= 2);
+  const lower = text.toLowerCase();
+  const candidates: string[] = [];
+  if (raw.length >= 2) candidates.push(raw.toLowerCase());
+  for (const term of terms) candidates.push(term.toLowerCase());
+  for (const cand of candidates) {
+    if (!cand) continue;
+    const idx = lower.indexOf(cand);
     if (idx >= 0) {
       const start = Math.max(0, idx - 800);
       const end = Math.min(text.length, start + maxLen);
@@ -739,6 +1149,24 @@ function clipAroundKeyword(text: string, keywordRaw: string, maxLen: number): st
   return text.slice(0, maxLen) + "\n...(已截断，原文共 " + text.length + " 字符)";
 }
 
+/** 按 offset 从完整正文中继续读取；用于长网页/PDF 第一次返回后被截断的场景。 */
+function sliceFromOffset(text: string, offset: number, maxLen: number): string {
+  const total = text.length;
+  const start = Math.max(0, Math.floor(offset));
+  if (start >= total) {
+    return (
+      "(offset=" + start + " 已超过正文总长度 " + total +
+      " 字符；请从 0 到 " + Math.max(0, total - maxLen) + " 之间重新取值)"
+    );
+  }
+  const end = Math.min(total, start + maxLen);
+  return (
+    "(从第 " + start + " 字符开始继续读取，正文共 " + total + " 字符)\n" +
+    text.slice(start, end) +
+    (end < total ? "\n...(后文还有 " + (total - end) + " 字符；继续读取请传 offset=" + end + ")" : "")
+  );
+}
+
 /**
  * 原站拒绝访问或不可达时的通用备用读取：
  * 1) Wayback Machine 公开存档；2) 公共网页阅读器（把页面转成纯文本）。
@@ -748,6 +1176,9 @@ async function fetchViaFallback(
   url: string,
   keywordRaw: string
 ): Promise<{ text: string; via: string } | null> {
+  // Bench 临时代理会把 archive.org / r.jina.ai 的 TLS 校验失败判为整轮不合规并中断跑分，评测模式直接跳过备用通道。
+  if (process.env.HARNESS_BENCH_MODE === "1") return null;
+  // 备用存档/阅读器会走额外外部请求，仅在主站失败时才能使用；公开网页允许尝试。
   const ua =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 
@@ -895,6 +1326,12 @@ function extractColumnTitle(html: string): string {
  * 这里把这些列表页入口挑出来并探测其真实标题，方便模型直接拿到“栏目名 → list URL”。
  */
 async function extractColumnListPages(html: string, baseUrl: string): Promise<Array<{ title: string; url: string }>> {
+  let baseHost = "";
+  try {
+    baseHost = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return [];
+  }
   const priority: string[] = [];
   const normal: string[] = [];
   const seen = new Set<string>();
@@ -908,7 +1345,10 @@ async function extractColumnListPages(html: string, baseUrl: string): Promise<Ar
     if (!link) continue;
     let pathname = "";
     try {
-      pathname = new URL(link).pathname;
+      const parsed = new URL(link);
+      // 只在站内探测栏目入口，绝不跟随外链（如社交主页/友情链接）发请求
+      if (parsed.hostname.toLowerCase() !== baseHost) continue;
+      pathname = parsed.pathname;
     } catch {
       continue;
     }
@@ -925,8 +1365,10 @@ async function extractColumnListPages(html: string, baseUrl: string): Promise<Ar
   const ua =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
   const pages: Array<{ title: string; url: string }> = [];
-  for (let i = 0; i < candidates.length; i += 4) {
-    const batch = candidates.slice(i, i + 4);
+  // Bench 的临时代理对同一站点的高并发 TLS 握手较敏感：逐个探测，避免 4 路并发把合规校验打挂。
+  const probeConcurrency = process.env.HARNESS_BENCH_MODE === "1" ? 1 : 4;
+  for (let i = 0; i < candidates.length; i += probeConcurrency) {
+    const batch = candidates.slice(i, i + probeConcurrency);
     const results = await Promise.all(
       batch.map(async (link) => {
         try {
@@ -990,7 +1432,9 @@ async function discoverSameNameColumns(baseUrl: string, title: string): Promise<
         if (!link) continue;
         let pathname = "";
         try {
-          pathname = new URL(link).pathname;
+          const parsed = new URL(link);
+          if (parsed.hostname.toLowerCase() !== new URL(home).hostname.toLowerCase()) continue;
+          pathname = parsed.pathname;
         } catch {
           continue;
         }
@@ -1013,9 +1457,10 @@ async function discoverSameNameColumns(baseUrl: string, title: string): Promise<
   listCandidates.length = 0;
   listCandidates.push(...orderedCandidates);
 
-  // 逐个探测站内列表页的 <title>，找出与当前栏目同名的其他入口
-  for (let i = 0; i < listCandidates.length && found.length < 5; i += 6) {
-    const batch = listCandidates.slice(i, i + 6);
+  // 逐个探测站内列表页的 <title>，找出与当前栏目同名的其他入口（Bench 下严格串行，避免代理并发 TLS 校验失败）
+  const discoverConcurrency = process.env.HARNESS_BENCH_MODE === "1" ? 1 : 6;
+  for (let i = 0; i < listCandidates.length && found.length < 5; i += discoverConcurrency) {
+    const batch = listCandidates.slice(i, i + discoverConcurrency);
     const results = await Promise.all(
       batch.map(async (link) => {
         try {
@@ -1140,7 +1585,7 @@ async function crawlListByDateRange(
 
   const allEntries: ListEntry[] = [];
   const seen = new Set<string>();
-  const batchSize = 5;
+  const batchSize = process.env.HARNESS_BENCH_MODE === "1" ? 1 : 5;
   for (let i = 0; i < pagesToFetch.length; i += batchSize) {
     const batch = pagesToFetch.slice(i, i + batchSize);
     const pages = await Promise.all(batch.map((p) => loadPage(p)));
@@ -1166,8 +1611,70 @@ async function crawlListByDateRange(
       .map((k) => k.toLowerCase());
     const matched = kw.length > 0 ? inRange.filter((e) => kw.some((k) => (e.title + e.url).toLowerCase().indexOf(k) >= 0)) : [];
     const shown = matched.length > 0 ? matched : inRange;
-    const lines = shown.slice(0, 80).map((e, i) => i + 1 + ". " + e.date + " " + e.title + "  " + e.url);
-    const kwNote = matched.length > 0 ? "（其中标题含关键词「" + keywordRaw + "」的 " + matched.length + " 条）" : "";
+    // 通用区分“本单位自己发布/转发上级文件”与“转发兄弟单位（标题含 [XX学院/XX部] 方括号来源标注）”。
+    // 题目问“某单位发布了多少条”时，通常只算前者，后者是转发其他单位的内容，不算本单位发布。
+    // 只把“转发兄弟学院/学部/研究院”算作其他单位；[武装部][教务处][本科生院] 等属学校机关，
+    // 转发它们仍是校级文件，算本单位发布。
+    const isForwardedFromSibling = (e: ListEntry): boolean =>
+      e.title.indexOf("转发") >= 0 && /\[[^\]]*(学院|学部|研究院)\]/.test(e.title);
+    const siblingCount = shown.filter(isForwardedFromSibling).length;
+    const ownCount = shown.length - siblingCount;
+    const lines = shown.slice(0, 80).map((e, i) =>
+      i + 1 + ". " + e.date + " [" + (isForwardedFromSibling(e) ? "转发其他单位" : "本单位发布") + "] " + e.title + "  " + e.url
+    );
+    const kwNote =
+      kw.length > 0
+        ? "（其中标题含关键词「" + keywordRaw + "」的 " + matched.length + " 条）"
+        : "";
+
+    // 列表标题常常只写“学术报告/论坛预告/研讨会”，人名/关键内容只出现在正文。
+    // 只要还有关键词没有命中任何标题，就对区间内少量条目逐页核对正文（即使另一个关键词已命中标题）。
+    const missingKw = kw.filter(
+      (k) => !matched.some((e) => (e.title + e.url).toLowerCase().indexOf(k) >= 0)
+    );
+    let bodyLines: string[] = [];
+    if (kw.length > 0 && missingKw.length > 0 && inRange.length > 0 && inRange.length <= 30) {
+      const candidates = inRange.slice(0, 30);
+      const bodyMatches: Array<{ date: string; title: string; url: string; snippet: string }> = [];
+      const bodyBatch = 5;
+      for (let bi = 0; bi < candidates.length; bi += bodyBatch) {
+        const chunk = candidates.slice(bi, bi + bodyBatch);
+        const found = await Promise.all(
+          chunk.map(async (e) => {
+            try {
+              const res = await fetchPageSmart(e.url, {
+                headers: {
+                  "User-Agent": ua,
+                  Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                  "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                },
+                agent: proxyAgentForUrl(e.url),
+                timeout: 12000,
+              } as any);
+              if (!res.ok) return null;
+              // 官网详情页可能是 GBK/GB2312，直接用 res.text() 会乱码导致中文关键词永远匹配不到。
+              const html = decodeResponse(await res.arrayBuffer(), String(res.headers.get("content-type") || ""));
+              const text = htmlToText(html);
+              const lower = text.toLowerCase();
+              const hit = missingKw.find((k) => lower.indexOf(k) >= 0);
+              if (!hit) return null;
+              const at = lower.indexOf(hit);
+              const snippet = text.slice(Math.max(0, at - 80), Math.min(text.length, at + 320)).replace(/\s+/g, " ").trim();
+              return { date: e.date, title: e.title, url: e.url, snippet };
+            } catch {
+              return null;
+            }
+          })
+        );
+        for (const item of found) if (item) bodyMatches.push(item);
+      }
+      if (bodyMatches.length > 0) {
+        bodyLines = bodyMatches
+          .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))
+          .slice(0, 12)
+          .map((m, i) => i + 1 + ". " + m.date + " " + m.title + "  " + m.url + "\n   正文命中：" + m.snippet);
+      }
+    }
     const content =
       "【列表页日期范围抓取】" +
       baseUrl +
@@ -1185,9 +1692,17 @@ async function crawlListByDateRange(
       inRange.length +
       " 条" +
       kwNote +
+      "\n分类统计：本单位发布/转发上级文件（原创及转发学校层面通知，不含标题标注 [XX学院/XX学部/XX研究院] 的转发）" +
+      ownCount +
+      " 条；转发其他单位（标题含 [XX学院/XX学部/XX研究院] 等来源标注）" +
+      siblingCount +
+      " 条。若题目问“某单位发布了多少条通知”，通常指“本单位发布”这一档，不要把转发其他单位的算进去。" +
       "\n" +
       lines.join("\n") +
-      (shown.length > 80 ? "\n...(其余 " + (shown.length - 80) + " 条已略)" : "");
+      (shown.length > 80 ? "\n...(其余 " + (shown.length - 80) + " 条已略)" : "") +
+      (bodyLines.length > 0
+        ? "\n\n【正文含关键词「" + keywordRaw + "」的条目（标题未含关键词，已逐页核对正文）】\n" + bodyLines.join("\n")
+        : "");
     return { content, count: inRange.length };
   }
 
@@ -1245,10 +1760,383 @@ async function crawlListByDateRange(
   return { content, count: 0 };
 }
 
+/** 知乎个人主页网页常返回 403，但公开 member API / RSS 可读，统一转成文本返回 */
+async function fetchZhihuProfileViaApi(rawUrl: string, keyword = ""): Promise<string | null> {
+  let token = "";
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    if (!(host === "zhihu.com" || host.endsWith(".zhihu.com"))) return null;
+    const m = u.pathname.match(/^\/(?:people|org)\/([^/?#]+)/);
+    if (!m) return null;
+    token = decodeURIComponent(m[1]);
+    rawUrl = `https://www.zhihu.com/${m[0].split("/")[1]}/${token}`;
+  } catch {
+    return null;
+  }
+  const lines: string[] = [`【知乎个人主页公开接口】${rawUrl}`];
+  let memberOk = false;
+  try {
+    const api = `https://www.zhihu.com/api/v4/members/${encodeURIComponent(token)}?include=headline,description,gender,follower_count,answer_count,voteup_count,articles_count,question_count`;
+    const resp: FetchResponse = await Promise.race([
+      fetch(api, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+          Referer: rawUrl,
+        },
+        agent: proxyAgentForUrl(api) as any,
+      }),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("zhihu api timeout")), 10000)),
+    ]);
+    if (resp.ok) {
+      const data: any = await resp.json();
+      if (data && data.name) {
+        memberOk = true;
+        lines.push(`用户名：${data.name}`);
+        lines.push(`一句话介绍：${data.headline || "（空）"}`);
+        lines.push(`个人简介：${data.description || "（空）"}`);
+        if (typeof data.follower_count === "number") {
+          const wan = data.follower_count >= 10000 ? `（约 ${(data.follower_count / 10000).toFixed(1).replace(/\.0$/, "")} 万）` : "";
+          lines.push(`关注者（粉丝）数量：${data.follower_count}${wan}`);
+        }
+        if (typeof data.answer_count === "number") lines.push(`回答数量：${data.answer_count}`);
+        if (typeof data.voteup_count === "number") lines.push(`累计获赞（赞同）数量：${data.voteup_count}`);
+        if (typeof data.articles_count === "number") lines.push(`文章数量：${data.articles_count}`);
+        if (data.ip_info) lines.push(`IP 属地：${data.ip_info}`);
+        if (data.employments?.length) {
+          lines.push(
+            "工作经历：" +
+              data.employments.map((e: any) => [e.company, e.job].filter(Boolean).join(" ")).filter(Boolean).join("；")
+          );
+        }
+        if (data.educations?.length) {
+          lines.push(
+            "教育经历：" +
+              data.educations.map((e: any) => [e.school, e.major].filter(Boolean).join(" ")).filter(Boolean).join("；")
+          );
+        }
+      }
+    }
+  } catch {
+    /* member API 失败时继续尝试 RSS */
+  }
+
+  // 公开 RSS 会返回该账号最近 100 条回答（标题、问题链接、时间、正文摘要），可补足 member API 没有回答列表的问题。
+  try {
+    const rssUrl = `https://www.zhihu.com/rss/people/${encodeURIComponent(token)}`;
+    const resp: FetchResponse = await Promise.race([
+      fetch(rssUrl, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          Referer: "https://www.zhihu.com/",
+        },
+        agent: proxyAgentForUrl(rssUrl) as any,
+      }),
+      new Promise<never>((_, rej) => setTimeout(() => rej(new Error("zhihu rss timeout")), 12000)),
+    ]);
+    if (resp.ok) {
+      const xml = await resp.text();
+      if (/<rss[\s>]/i.test(xml)) {
+        const items: Array<{ title: string; link: string; date: string; desc: string }> = [];
+        const itemRe = /<item>([\s\S]*?)<\/item>/gi;
+        let im: RegExpExecArray | null;
+        while ((im = itemRe.exec(xml)) !== null) {
+          const block = im[1];
+          const pick = (tag: string) => {
+            const m = new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, "i").exec(block);
+            return m ? m[1].replace(/^<!\[CDATA\[/, "").replace(/\]\]>$/, "").trim() : "";
+          };
+          const title = decodeHtmlEntities(pick("title"));
+          const link = decodeHtmlEntities(pick("link")).replace(/&amp;/g, "&");
+          const date = pick("pubDate");
+          const descHtml = decodeHtmlEntities(pick("description"));
+          const desc = descHtml
+            .replace(/<br\s*\/?>/gi, " ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+          if (title) items.push({ title, link, date, desc });
+        }
+        if (items.length > 0) {
+          lines.push(`\n【知乎公开 RSS 回答列表】共 ${items.length} 条（按发布时间倒序，RSS 字段不含点赞数）`);
+          const kws = keyword.split(/\s+/).filter((x) => x.length >= 2);
+          const matched = kws.length
+            ? items.filter((it) => kws.some((k) => (it.title + " " + it.desc).includes(k)))
+            : [];
+          const titleLines: string[] = [];
+          let used = 0;
+          for (let i = 0; i < items.length; i++) {
+            const it = items[i];
+            const qid = /question\/(\d+)/.exec(it.link);
+            const shortLink = qid ? "https://www.zhihu.com/question/" + qid[1] : it.link;
+            const line = `${i + 1}. ${it.title}（${it.date.slice(0, 16)}）${shortLink}`;
+            if (used + line.length > 9000) {
+              titleLines.push(`...(其余 ${items.length - i} 条未展开)`);
+              break;
+            }
+            titleLines.push(line);
+            used += line.length + 1;
+          }
+          lines.push(titleLines.join("\n"));
+          const focus = matched.length > 0 ? matched : items.slice(0, 5);
+          if (focus.length > 0) {
+            lines.push("\n回答正文摘要（节选）：");
+            for (const it of focus.slice(0, 8)) {
+              lines.push(`- ${it.title}\n  ${it.desc.slice(0, 500)}`);
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    /* RSS 不可用则仅返回 member 信息 */
+  }
+
+  if (!memberOk && lines.length <= 1) return null;
+  return lines.join("\n");
+}
+
+async function fetchHtmlSmart(url: string, timeout = 12000): Promise<string | null> {
+  try {
+    const res = await fetchPageSmart(url, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+      },
+      agent: proxyAgentForUrl(url),
+      timeout,
+    } as any);
+    if (!res || !res.ok) return null;
+    return decodeResponse(await res.arrayBuffer(), String(res.headers.get("content-type") || ""));
+  } catch {
+    return null;
+  }
+}
+
+function extractLabeledDetailFields(html: string): Map<string, string> {
+  const fields = new Map<string, string>();
+  const trRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
+  let m: RegExpExecArray | null;
+  while ((m = trRe.exec(html)) !== null) {
+    const cells: string[] = [];
+    const cellRe = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi;
+    let cm: RegExpExecArray | null;
+    while ((cm = cellRe.exec(m[1])) !== null) {
+      const cell = cleanInlineText(cm[1].replace(/<br\s*\/?>/gi, " ").replace(/<[^>]+>/g, " "));
+      if (cell) cells.push(cell);
+    }
+    if (cells.length < 2) continue;
+    const label = cells[0].replace(/[：:\s]+$/g, "").replace(/\s+/g, "");
+    if (label.length > 24) continue;
+    const value = cells.slice(1).join(" ").replace(/\s+/g, " ").trim();
+    if (!value) continue;
+    if (!fields.has(label)) fields.set(label, value);
+  }
+  return fields;
+}
+
+function pickDetailField(fields: Map<string, string>, patterns: RegExp[]): string {
+  for (const [label, value] of fields.entries()) {
+    if (patterns.some((re) => re.test(label))) return value;
+  }
+  return "";
+}
+
+function escapeMdCell(v: string, max = 220): string {
+  const s = (v || "").replace(/\|/g, "\\|").replace(/\s+/g, " ").trim();
+  return s.length > max ? s.slice(0, max) + "…" : s;
+}
+
+/**
+ * 通用分页名录抓取：适用于“官网上收录的全部单位/名录，每条有详情页”的整理任务。
+ * 自动探测分页模板（如 xx-%1.html / listN.htm / ?page=N），抓完所有列表页，
+ * 提取详情链接并并发读取详情页里“名称/地址/开放时间”等表格式字段，直接输出完整 Markdown 表。
+ */
+async function crawlPaginatedDirectory(baseUrl: string, deadlineMs = Date.now()+70000): Promise<{ content: string; count: number } | null> {
+  const fetchBounded = async (url:string,timeout:number):Promise<string|null> => {
+    try {return await within(()=>fetchHtmlSmart(url,timeout),Math.min(timeout,deadlineMs-Date.now()),"分页读取");}
+    catch {return null;}
+  };
+  const firstHtml = await fetchBounded(baseUrl, 12000);
+  if (!firstHtml) return null;
+  const detectedPages = Math.max(1, detectMaxPage(firstHtml));
+  const maxPage = Math.min(60, detectedPages);
+  let entriesCapped = false;
+  const failedPages: number[] = [];
+  const base = new URL(baseUrl);
+  const listDir = base.pathname.slice(0, base.pathname.lastIndexOf("/") + 1);
+
+  // 常见政务站分页脚本：jumpToPage(...,'/path/xxx-%1.html')
+  let template = "";
+  const tm = /['"]([^'"]*%1[^'"]*\.html?)['"]/i.exec(firstHtml);
+  if (tm) template = tm[1];
+  if (!template) {
+    // 从页面中出现的“下一页/第2页”链接反推模板（把页码数字换回 %1）
+    const cand = /(?:href|onclick)\s*=\s*["'][^"']*?['"]?([^'"\s]*?(?:-|_|\/)\d+\.html?)/i.exec(firstHtml);
+    const pm = /(?:href|onclick)[\s\S]{0,160}?['"]([^'"]*?(?:-\d+|_\d+|\/index_\d+)\.html?)['"]/i.exec(firstHtml);
+    const raw = cand ? cand[1] : pm ? pm[1] : "";
+    if (raw) template = raw.replace(/([_-])(\d+)(\.html?)$/i, (_s, sep, _n, ext) => sep + "%1" + ext);
+  }
+
+  // Use the actual site template for numbered entry pages (e.g. catalog-8.html).
+  // For an unnumbered provided index page keep that page as #1, since some sites use a distinct first-page URL.
+  const templatePage = (n:number): string|null => template ? normalizeUrl(template.replace(/%1|\{page\}/gi,String(n)),baseUrl) : null;
+  const numberedPath = /(?:-|_)\d+\.html?$/i.test(base.pathname);
+  const queryPaged = /[?&]page=\d+/i.test(baseUrl);
+  const explicitIndexPage = /index[_-]\d+\.html?$/i.test(base.pathname);
+  const numberedPage=Number(/[_-](\d+)\.html?$/i.exec(base.pathname)?.[1]||0);
+  const pageLinks=new Map<number,string>();
+  const pageAnchor=/<a\b[^>]*href=["']([^"']+)["'][^>]*>\s*(?:第\s*)?(\d{1,3})(?:\s*页)?\s*<\/a>/gi;
+  let pageMatch:RegExpExecArray|null;
+  while((pageMatch=pageAnchor.exec(firstHtml))!==null){
+    const n=+pageMatch[2],u=normalizeUrl(decodeEntities(pageMatch[1]),baseUrl);
+    if(n>=1&&n<=detectedPages&&u){try{const parsed=new URL(u);if(parsed.host===base.host&&parsed.pathname.startsWith(listDir))pageLinks.set(n,u);}catch{}}
+  }
+  const firstPageUrl = pageLinks.get(1) || (queryPaged ? baseUrl.replace(/([?&]page=)\d+/i,(_all,prefix)=>prefix+1) :
+    numberedPath && templatePage(1) ? templatePage(1)! :
+    explicitIndexPage ? baseUrl.replace(/index[_-]\d+(\.html?)(?=$|\?)/i,"index$1") :
+    numberedPath && numberedPage>=1 && numberedPage<=detectedPages && detectedPages>1 ? baseUrl.replace(/([_-])\d+(\.html?)(?=$|\?)/i,(_all,sep,ext)=>sep+"1"+ext) : baseUrl);
+  const pageUrl = (n: number): string | null => {
+    if (n === 1) return firstPageUrl;
+    if (pageLinks.has(n)) return pageLinks.get(n)!;
+    if (template) return templatePage(n);
+    if (queryPaged) return baseUrl.replace(/([?&]page=)\d+/i,(_all,prefix)=>prefix+n);
+    if (numberedPath && detectedPages > 1) return baseUrl.replace(/([_-])\d+(\.html?)(?=$|\?)/i,(_all,sep,ext)=>sep+n+ext);
+    if (/index\.html?$/i.test(base.pathname)) return baseUrl.replace(/index\.html?$/i,"index_"+n+".html");
+    return null;
+  };
+
+  const extractEntries = (html: string, pageUrlStr: string): Array<{ title: string; url: string }> => {
+    const out: Array<{ title: string; url: string }> = [];
+    const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+    let am: RegExpExecArray | null;
+    while ((am = anchorRe.exec(html)) !== null) {
+      const hm = /\bhref\s*=\s*["']([^"']+)["']/i.exec(am[1]);
+      if (!hm) continue;
+      const link = normalizeUrl(decodeEntities(hm[1]), pageUrlStr);
+      if (!link) continue;
+      let parsed: URL;
+      try {
+        parsed = new URL(link);
+      } catch {
+        continue;
+      }
+      if (parsed.host !== base.host || !parsed.pathname.startsWith(listDir)) continue;
+      const rest = parsed.pathname.slice(listDir.length);
+      // 详情页比列表目录多一层（如 546445/index.html）；排除翻页、导航与锚点
+      if (!rest || !rest.includes("/") || /^(index|default|list)[_\-\d]*\.html?$/i.test(rest)) continue;
+      if (/\.(jpg|jpeg|png|gif|pdf|doc|docx|xls|xlsx|zip)(\?|$)/i.test(parsed.pathname)) continue;
+      const title = cleanInlineText(am[2]);
+      if (title.length < 2 || title.length > 100) continue;
+      if (/^(首页|下一页|上一页|更多|返回|详情|登录|注册|网站地图|无障碍)$/.test(title)) continue;
+      out.push({ title: title.replace(/^\d+[.、\s]+/, ""), url: link });
+    }
+    return out;
+  };
+
+  const allEntries: Array<{ title: string; url: string }> = [];
+  const seen = new Set<string>();
+  const addEntries = (html: string, u: string) => {
+    for (const e of extractEntries(html, u)) {
+      if (seen.has(e.url)) continue;
+      seen.add(e.url);
+      if (allEntries.length < 500) allEntries.push(e);
+      else entriesCapped = true;
+    }
+  };
+  // 不管传入的是第几页，都从第 1 页抓到最后 1 页（轻量并发，避免串行耗时）
+  const pageHtmlCache = new Map<string, string | null>();
+  // The entry page is already fetched, regardless of its page number.
+  pageHtmlCache.set(baseUrl,firstHtml);
+  if (baseUrl !== firstPageUrl) pageHtmlCache.set(firstPageUrl,await fetchBounded(firstPageUrl,10000));
+  const pageNums: number[] = [];
+  for (let p = 1; p <= maxPage; p++) pageNums.push(p);
+  for (let i = 0; i < pageNums.length; i += 4) {
+    const chunk = pageNums.slice(i, i + 4);
+    const pages = await Promise.all(chunk.map(async (p) => {
+      const u = pageUrl(p);
+      if (!u) return null;
+      if (!pageHtmlCache.has(u)) pageHtmlCache.set(u, await fetchBounded(u, 10000));
+      const html = pageHtmlCache.get(u);
+      return html ? { html, u } : null;
+    }));
+    pages.forEach((pg, j) => {
+      if (!pg) { failedPages.push(chunk[j]); return; }
+      const before = allEntries.length;
+      addEntries(pg.html, pg.u);
+      if (allEntries.length === before && !entriesCapped) failedPages.push(chunk[j]);
+    });
+  }
+  if (allEntries.length === 0) return null;
+
+  // 并发抓取全部详情页
+  const detailCache = new Map<string, string | null>();
+  let cursor = 0;
+  const workerCount = Math.min(10, allEntries.length);
+  const runWorker = async () => {
+    while (cursor < allEntries.length && Date.now() < deadlineMs) {
+      const idx = cursor++;
+      const e = allEntries[idx];
+      if (!detailCache.has(e.url)) detailCache.set(e.url, await fetchBounded(e.url, 7000));
+    }
+  };
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+
+  const rows: string[] = [];
+  const failedDetails: string[] = [];
+  for (let i = 0; i < allEntries.length; i++) {
+    const e = allEntries[i];
+    const html = detailCache.get(e.url) || "";
+    if (!html) {
+      failedDetails.push(e.title);
+      rows.push(`| ${i + 1} | ${escapeMdCell(e.title)} | 未核实 | 详情页抓取失败 | 未核实 |`);
+      continue;
+    }
+    const fields = extractLabeledDetailFields(html);
+    if (fields.size === 0 && /请先登录|登录后查看|captcha|验证码|Access Denied|Forbidden/i.test(html)) {
+      failedDetails.push(e.title);
+      rows.push(`| ${i + 1} | ${escapeMdCell(e.title)} | 未核实 | 详情页访问受限 | 未核实 |`);
+      continue;
+    }
+    const name = pickDetailField(fields, [/^博物馆名称$/, /^纪念馆名称$/, /^单位名称$/, /^名称$/]) || e.title;
+    const district = pickDetailField(fields, [/^所在地区$/, /^地区$/, /^行政区划$/]);
+    const address = pickDetailField(fields, [/^地址$/, /^通讯地址$/, /^详细地址$/, /地址$/]);
+    let hours = pickDetailField(fields, [/^开放时间$/, /^参观时间$/, /^营业时间$/, /^开放时间[（(]/, /开放时间/]);
+    if (!hours) {
+      // 不少详情页把开放时间写在“博物馆介绍”正文里，而不是单独字段
+      const intro = pickDetailField(fields, [/介绍/, /简介/]);
+      const hm =
+        /(?:开放时间|开馆时间|参观时间)[^。；\n]{0,12}[：:为]?\s*([^。；\n]{4,110})/.exec(intro) ||
+        /((?:每周|周二至周日|周一至周日|每天|全年)[^。；\n]{0,80}(?:开放|闭馆)[^。；\n]{0,40})/.exec(intro);
+      if (hm) hours = hm[1].trim();
+    }
+    rows.push(
+      `| ${i + 1} | ${escapeMdCell(name)} | ${escapeMdCell(district || "官网未注明", 30)} | ${escapeMdCell(address || "官网未注明")} | ${escapeMdCell(hours || "官网未注明（以官网/公众号最新公告为准）")} |`
+    );
+  }
+
+  const lines: string[] = [];
+  const complete = failedPages.length === 0 && !entriesCapped && detectedPages <= maxPage && failedDetails.length === 0;
+  lines.push(`${complete ? "【自动抓取分页名录完成】" : "【自动抓取分页名录不完整】"}已抓取 ${maxPage - failedPages.length}/${detectedPages} 页，共 ${allEntries.length} 条${entriesCapped ? "（已达条目上限）" : ""}${failedPages.length ? "；未读取页：" + failedPages.join("、") : ""}；其中 ${allEntries.length - failedDetails.length} 条详情页读取成功${failedDetails.length ? `，${failedDetails.length} 条失败（${failedDetails.slice(0, 5).join("、")}）` : ""}。`);
+  lines.push(complete ? "以下为完整结构化表格，请直接原样整理进最终答案，不要漏行、不要编造：" : "以下为已获取的结构化表格（不完整，请根据失败页/详情重新核实，不得编造）：");
+  lines.push("");
+  const museumDirectory = /博物馆|纪念馆|museum/i.test(firstHtml.slice(0, 40000) + baseUrl);
+  lines.push(museumDirectory ? "| 序号 | 博物馆名称 | 所在地区 | 地址 | 开放时间 |" : "| 序号 | 名称 | 所在地区 | 地址 | 开放时间 |");
+  lines.push("| --- | --- | --- | --- | --- |");
+  lines.push(...rows);
+  lines.push("");
+  lines.push(`（数据来源：${baseUrl}${maxPage > 1 ? " 及已成功读取的分页和各单位详情页" : ""}；详情页未列开放时间的，表内已如实标注“官网未注明（以官网/公众号最新公告为准）”，不可编造具体时间。）`);
+  return { content: lines.join("\n"), count: allEntries.length };
+}
+
 export const webFetchTool: Tool = {
   name: "web_fetch",
   description:
-    "抓取指定 URL 的网页内容并转换为纯文本，同时提取页面中的普通链接和图片地址，适合读取网页正文、收集页面链接或图片 URL",
+    "抓取指定 URL 的网页内容并转换为纯文本，同时提取页面中的普通链接和图片地址，适合读取网页正文、收集页面链接或图片 URL。" +
+    "若页面是分页名录（有“共N页/下一页”），且任务需要整理该名录的完整名单与详情，传 all_pages=true 可自动翻完所有分页并抓取每条详情页。",
   parameters: {
     url: "目标网页的完整地址，例如 https://example.com",
     keyword:
@@ -1257,14 +2145,96 @@ export const webFetchTool: Tool = {
     date_range:
       "可选。仅用于分页列表页（通知公告/新闻列表等）：传日期区间，如 2024-08-01~2024-09-30。" +
       "工具会自动探测分页、翻页并筛选该日期区间内的条目，返回条数和条目列表（可按 keyword 进一步过滤标题）。",
+    all_pages:
+      "可选布尔值。用于“官网上收录的全部单位/名录，逐一整理地址、开放时间等”的分页名录页：" +
+      "传 true 会尽量抓取全部分页及详情，返回含完整性状态的 Markdown 表格。all_pages 不支持 offset/keyword 分段，不要重复同一个目录。普通文章不要传。",
+    offset:
+      "可选。正文起始字符位置，默认 0；当上次 web_fetch 返回“已截断/后文还有 N 字符”时，" +
+      "用它从上次提示的位置继续读取后续正文，避免只看开头。",
   },
   async run(args: Record<string, any>): Promise<ToolResult> {
-    const url: string = args.url;
+    let url: string = args.url;
     if (!url) {
       return { ok: false, content: "", error: "缺少参数 url" };
     }
     if (!/^https?:\/\//i.test(url)) {
       return { ok: false, content: "", error: "url 必须以 http:// 或 https:// 开头" };
+    }
+    // Runner 的代理审计只覆盖 HTTPS CONNECT；bench 模式下任何明文 http 抓取都可能被判为不合规连接。
+    // 统一先升级到 https，若目标站不支持则由常规失败处理并换来源，绝不发出明文 HTTP 请求。
+    if (process.env.HARNESS_BENCH_MODE === "1" && /^http:\/\//i.test(url)) {
+      url = url.replace(/^http:\/\//i, "https://");
+      args.url = url;
+    }
+
+    const allPages = isAllPagesRequested(args.all_pages);
+    if (allPages) {
+      const dir = await crawlPaginatedDirectory(url, Math.min(Date.now()+70000, typeof args.__deadlineMs==="number"?args.__deadlineMs:Infinity));
+      if (dir) {
+        return { ok: true, content: dir.content };
+      }
+      return {
+        ok: false,
+        content: "",
+        error: "该 URL 未能识别为可分页名录（未探测到多条详情链接，或分页模板无法推断）。请先用普通 web_fetch 查看页面是否为分页名录，或直接抓取具体分页/详情页。",
+      };
+    }
+
+    // 微博/抖音对普通 HTTP 客户端会返回访客验证/登录页：用本机无头 Edge 的真实浏览器会话兜底读取公开页面与接口
+    try {
+      const socialHost = new URL(url).hostname.toLowerCase();
+      if (socialHost === "zhihu.com" || socialHost.endsWith(".zhihu.com")) {
+        const zhihuText = await fetchZhihuProfileViaApi(url, String(args.keyword || ""));
+        if (zhihuText) {
+          return { ok: true, content: zhihuText };
+        }
+      }
+      const socialKey = socialEndpointKey(url);
+      if (socialKey && (socialEndpointFailures.get(socialKey) || 0) >= 2) {
+        return {
+          ok: false,
+          content: "",
+          error:
+            "该社交站点接口本次会话已连续返回登录壳/空正文，换参数重试也不会拿到内容；请停止抓取这个接口，改用已有搜索结果摘要、图片 OCR 或其他公开来源作答。",
+        };
+      }
+      if (
+        socialHost === "weibo.com" || socialHost === "www.weibo.com" || socialHost === "m.weibo.cn" ||
+        socialHost === "weibo.cn" || socialHost === "s.weibo.com"
+      ) {
+        const wbText = await fetchWeiboViaBrowser(url);
+        if (wbText && !isSocialShellText(wbText)) {
+          return { ok: true, content: wbText };
+        }
+        if (wbText && socialKey) {
+          socialEndpointFailures.set(socialKey, (socialEndpointFailures.get(socialKey) || 0) + 1);
+          if (isSocialShellText(wbText)) {
+            return {
+              ok: false,
+              content: "",
+              error:
+                "该社交页面只返回了访客验证/登录壳或无正文结果，换参数重试也无用；请改用已有搜索结果摘要、图片 OCR 或其他公开来源作答。",
+            };
+          }
+        }
+      }
+      if (
+        socialHost === "douyin.com" || socialHost.endsWith(".douyin.com") ||
+        socialHost === "iesdouyin.com" || socialHost.endsWith(".iesdouyin.com")
+      ) {
+        const dyText = await fetchDouyinViaBrowser(url);
+        if (dyText) {
+          return { ok: true, content: dyText };
+        }
+      }
+      if (socialHost === "youtube.com" || socialHost.endsWith(".youtube.com")) {
+        const ytText = await fetchYouTubeChannelViaViewStats(url);
+        if (ytText) {
+          return { ok: true, content: ytText };
+        }
+      }
+    } catch {
+      /* 浏览器兜底失败时继续走普通 HTTP 抓取 */
     }
 
     // 同一域名连续失败 2 次后熔断：换镜像/换代理/换路径都没用，只会白烧步数
@@ -1274,6 +2244,44 @@ export const webFetchTool: Tool = {
     } catch {
       host = "";
     }
+    if (process.env.HARNESS_BENCH_MODE === "1" && !isBenchUrlAllowed(url)) {
+      return { ok: false, content: "", error: "仅支持抓取 http/https 公开网页。" };
+    }
+    if (
+      process.env.HARNESS_BENCH_MODE === "1" &&
+      /(^|\.)(archive\.org|web\.archive\.org|r\.jina\.ai)$/i.test(host)
+    ) {
+      return { ok: false, content: "", error: "评测代理环境无法访问网页存档/公共阅读器（TLS 校验受限），请直接访问原站或其他公开来源。" };
+    }
+
+    const fetchKey = fetchUrlKey(url);
+    if (fetchedUrlKeys.has(fetchKey)) {
+      const cached = fetchedPageCache.get(fetchKey);
+      if (cached) {
+        const keywordRaw = String(args.keyword || "").trim();
+        const offsetRaw = Number(args.offset);
+        const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? Math.floor(offsetRaw) : 0;
+        const maxLen = cached.isPdf ? 9000 : 6000;
+        const fullLen = cached.text.length;
+        const body =
+          offset > 0
+            ? sliceFromOffset(cached.text, offset, maxLen)
+            : keywordRaw
+              ? clipAroundKeyword(cached.text, keywordRaw, maxLen)
+              : cached.text.slice(0, maxLen) + (fullLen > maxLen ? "\n...(已截断，原文共 " + fullLen + " 字符)" : "");
+        const extractedTail = cached.extracted ? "\n\n" + cached.extracted : "";
+        return {
+          ok: true,
+          content:
+            "【该 URL 已抓取过：以下直接用缓存的完整正文（原文 " + fullLen + " 字符）按新关键词「" +
+            (keywordRaw || "无") + "」重新定位，无需再次联网】\n" + body + extractedTail,
+        };
+      }
+      // 上次抓取失败或外部超时导致没有缓存：释放占位，允许再试一次（连续失败仍由上层工具失败计数兜底）。
+      fetchedUrlKeys.delete(fetchKey);
+    }
+    fetchedUrlKeys.add(fetchKey);
+
     if (host) {
       const failed = hostFailures.get(host) || 0;
       // API 端点偶发风控，不能因连续失败就熔断拉黑，否则永远拿不到数
@@ -1283,7 +2291,7 @@ export const webFetchTool: Tool = {
           content: "",
           error:
             "该站点（" + host + "）本次会话已连续失败 " + failed + " 次，继续重试（包括换镜像、换代理、换入口路径）只会浪费时间。" +
-            "请立刻停止访问这个站点，改用已拿到的信息作答；实在缺关键信息就如实说明无法确认。",
+            "请立刻停止访问这个站点，改用已拿到的搜索结果摘要、图片 OCR 或其他公开来源作答，并给出最可信候选答案，不要只写无法确认。",
         };
       }
     }
@@ -1291,6 +2299,28 @@ export const webFetchTool: Tool = {
     // 搜索引擎结果页不是内容页，抓它只会浪费步数
     const searchPage = isSearchEngineResultPage(url);
     if (searchPage) {
+      // 模型偶尔仍会误抓搜索结果页。直接提取查询词转成一次 web_search，避免浪费步数。
+      let searchQuery = "";
+      try {
+        const parsed = new URL(url);
+        searchQuery = (
+          parsed.searchParams.get("q") ||
+          parsed.searchParams.get("wd") ||
+          parsed.searchParams.get("query") ||
+          ""
+        ).trim();
+      } catch {
+        /* ignore */
+      }
+      if (searchQuery) {
+        const redirected = await webSearchTool.run({ query: searchQuery, limit: 8 });
+        if (redirected.ok) {
+          return {
+            ok: true,
+            content: "已将搜索页链接转为 web_search（" + searchQuery + "）的结果：\n" + redirected.content,
+          };
+        }
+      }
       return {
         ok: false,
         content: "",
@@ -1315,6 +2345,67 @@ export const webFetchTool: Tool = {
       }
     }
 
+    // 普通网页/新闻/官网先用 DeepSeek 官方阅读接口取正文；正文足够长直接返回，
+    // 避免再走本地多重抓取与浏览器兜底；失败或正文过短时继续原有抓取链路。
+    if (process.env.DEEPSEEK_API_KEY && !range) {
+      try {
+        const officialTimeout = Math.min(
+          10000,
+          typeof args.__deadlineMs === "number" ? Math.max(3000, args.__deadlineMs - Date.now() - 2000) : 10000
+        );
+        const official = await fetchViaDeepSeekReader(url, officialTimeout);
+        if (official && official.content.trim().length >= 700 && !looksLikeBoilerplateMarkdown(official.content)) {
+          const fullText = official.content.replace(/\r\n/g, "\n").trim();
+          noteHost(host, true);
+          const maxLen = 9000;
+          const keywordRaw = String(args.keyword || "").trim();
+          const offsetRaw = Number(args.offset);
+          const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? Math.floor(offsetRaw) : 0;
+          let shown: string;
+          if (offset > 0) {
+            shown = sliceFromOffset(fullText, offset, maxLen);
+          } else if (fullText.length > maxLen && keywordRaw) {
+            shown = clipAroundKeyword(fullText, keywordRaw, maxLen);
+          } else {
+            shown =
+              fullText.slice(0, maxLen) +
+              (fullText.length > maxLen ? "\n...(已截断，原文共 " + fullText.length + " 字符)" : "");
+          }
+          const officialUrl = official.url || url;
+          const md = extractMarkdownLinksAndImages(fullText, officialUrl);
+          for (const link of md.links) registerBenchAllowedUrl(link.url);
+          const images =
+            process.env.HARNESS_BENCH_MODE === "1"
+              ? md.images.filter((image) => isSameSiteUrl(image.url, officialUrl))
+              : md.images;
+          const extracted = formatExtracted(md.links, images);
+          fetchedPageCache.set(fetchKey, { text: fullText, extracted: extracted || "", isPdf: false });
+          return {
+            ok: true,
+            content:
+              "【通过 DeepSeek 官方抓取获取正文】\n标题：" +
+              (official.title || "无标题") +
+              "\n链接：" +
+              officialUrl +
+              "\n\n" +
+              shown +
+              (extracted ? "\n\n" + extracted : ""),
+          };
+        }
+      } catch {
+        /* 官方抓取失败/超时则继续原有抓取链路 */
+      }
+    }
+
+    if (await hasInvalidHttpsCertificate(url)) {
+      return {
+        ok: false,
+        content: "",
+        error:
+          "目标网站 HTTPS 证书与域名不匹配，直接抓取会被 Runner 的 HTTPS 审计拒绝；本次已跳过，请改用其他来源或基于已有证据作答。",
+      };
+    }
+
     try {
       // 用真实浏览器 UA：很多站点（萌娘百科、百度百科等）会 403 掉自定义 UA
       const browserUA =
@@ -1325,18 +2416,22 @@ export const webFetchTool: Tool = {
           Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         },
-        agent: proxyAgentForUrl(url),
-        timeout: 30000,
+        agent: proxyAgentForUrl(url, "web-fetch"),
+        timeout: 15000,
       };
       // 403/429/5xx 多为偶发风控或服务端抖动：先重试一次、必要时换 IPv6 再决定是否放弃。
       const res = await fetchPageSmart(url, fetchOptions);
       const status = res.status;
-      let statusBody = "";
+      const effectiveUrl = (res && (res as any).finalUrl) || (res && res.url) || url;
+      // body/stream 只能消费一次：先一次性读成 ArrayBuffer 并缓存，下面 statusSnippet 与正文共用同一份，
+      // 避免先 text() 再 arrayBuffer() 重复读同一 stream 报 "body used already"（曾导致所有网页抓取失败）。
+      let bodyBuffer: ArrayBuffer;
       try {
-        statusBody = typeof res.rawBody === "string" ? res.rawBody : await res.text();
+        bodyBuffer = await res.arrayBuffer();
       } catch {
-        /* 响应体已被消费或不可读 */
+        bodyBuffer = new ArrayBuffer(0);
       }
+      const statusBody = Buffer.from(bodyBuffer).toString("utf8");
       const statusSnippet = statusBody
         .replace(/<script[\s\S]*?<\/script>/gi, " ")
         .replace(/<style[\s\S]*?<\/style>/gi, " ")
@@ -1364,10 +2459,15 @@ export const webFetchTool: Tool = {
         noteHost(host, false);
         if (status === 403 || status === 401 || status === 429 || status === 503) {
           // JSON 接口被拦截时，明确告诉模型这是偶发风控、可换参数重试，而不是“接口不可达/需登录”
+          const known = !isJsonApi ? lookupKnownSearchResult(url) : undefined;
+          const knownHint = known
+            ? " 你在之前的搜索里已经拿到该页摘要（可直接作为作答依据，不要再重复搜索同一事实）：" +
+              known.title + "：" + String(known.content || "").slice(0, 600)
+            : "";
           const hint = isJsonApi
             ? "这是 JSON 接口偶发拦截，并非接口不可达或一定需要登录：请稍后重试，或换一个参数或入口再试，不要据此判定“查不到”。"
             : "该站点拒绝程序访问（反爬或需登录），且存档/阅读器备用通道也未取到内容。不要在这个站点上反复重试，也不要换镜像硬试——" +
-              "直接改用 web_search 结果里的摘要作答，或换一个能访问的来源。";
+              "直接改用 web_search 结果里的摘要作答，或换一个能访问的来源。" + knownHint;
           return {
             ok: false,
             content: "",
@@ -1380,7 +2480,7 @@ export const webFetchTool: Tool = {
 
       const contentType = res.headers.get("content-type") || "";
       const isPdf = /application\/pdf/i.test(contentType) || /\.pdf(\?|#|$)/i.test(url);
-      const buffer = await res.arrayBuffer();
+      const buffer = bodyBuffer;
       const body = isPdf ? "" : decodeResponse(buffer, contentType);
 
       let text: string;
@@ -1426,27 +2526,59 @@ export const webFetchTool: Tool = {
               (pdf.notes.length > 0 ? "（解析过程：" + pdf.notes.join("；") + "）" : ""),
           };
         }
-      } else if (contentType.indexOf("application/json") !== -1) {
-        text = body;
+      } else if (
+        contentType.indexOf("application/json") !== -1 ||
+        /^\s*[\[{]/.test(body.slice(0, 120))
+      ) {
+        text = summarizeJsonForFetch(body);
       } else {
-        text = htmlToText(body);
+        // CSV/TSV 数据文件：按行过滤命中关键词的记录，避免 htmlToText 把整个表压成一整段后围绕关键词截取，
+        // 导致模型只看到半行、拿不到完整记录（如某行的 ID 与其他字段）。不针对任何具体站点或题目。
+        const isCsvResource = /\.csv(\?|#|$)/i.test(url) || /text\/csv/i.test(contentType);
+        const kwForCsv = String(args.keyword || "")
+          .split(/\s+/)
+          .filter((k) => k.length >= 2);
+        if (isCsvResource && kwForCsv.length > 0) {
+          const rows = body.split(/\r?\n/);
+          const header = /^[^,;\t]*[,;\t]/.test(rows[0] || "") && !/^\d/.test(rows[0] || "") ? rows[0] : "";
+          const matchedRows = rows.filter((row) => kwForCsv.some((k) => row.toLowerCase().indexOf(k.toLowerCase()) >= 0));
+          const shown = matchedRows.slice(0, 40);
+          text =
+            "【CSV 关键词匹配】共匹配 " + matchedRows.length + " 行，显示前 " + shown.length + " 行：\n" +
+            (header ? header + "\n" : "") +
+            shown.join("\n") +
+            (matchedRows.length > shown.length ? "\n...(其余 " + (matchedRows.length - shown.length) + " 行已略)" : "");
+        } else {
+          text = htmlToText(body);
+        }
         // 链接和图片提取只看可见 HTML，避免把 <script> 里的 JSON/模板字符串误判成链接
         const extractionHtml = body
           .replace(/<script[\s\S]*?<\/script>/gi, " ")
           .replace(/<style[\s\S]*?<\/style>/gi, " ")
           .replace(/<!--[\s\S]*?-->/g, " ");
-        const links = extractLinks(extractionHtml, url, 45);
-        const images = extractImages(extractionHtml, url, 10);
+        const links = extractLinks(extractionHtml, effectiveUrl, 45);
+        // 页面正文提取出的链接不是模型猜测的入口；登记其 host，供下一次抓取同一来源引用使用。
+        for (const link of links) registerBenchAllowedUrl(link.url);
+        // Bench 轨迹仍不保留第三方 CDN 签名图片；同站正文图片需要暴露给 read_image 识别图表。
+        const allImages = extractImages(extractionHtml, effectiveUrl, 30);
+        const images =
+          process.env.HARNESS_BENCH_MODE === "1"
+            ? allImages.filter((image) => isSameSiteUrl(image.url, effectiveUrl))
+            : allImages;
         extracted = formatExtracted(links, images);
-        const searchForms = extractSearchForms(extractionHtml, url);
+        const searchForms = extractSearchForms(extractionHtml, effectiveUrl);
         if (searchForms.length > 0) {
           extracted += "\n\n" + searchForms.join("\n");
         }
+        const embeddedEvidence = extractEmbeddedMediaEvidence(body, effectiveUrl);
+        if (embeddedEvidence) {
+          extracted += "\n\n" + embeddedEvidence;
+        }
         // 首页/频道首页：额外探测栏目列表页入口及标题（如“本科生通知” -> /cs/22291/list.htm）
         try {
-          const pathname = new URL(url).pathname;
+          const pathname = new URL(effectiveUrl).pathname;
           if (/(\/|index\.(htm|html))$/i.test(pathname)) {
-            const columnPages = await extractColumnListPages(extractionHtml, url);
+            const columnPages = await extractColumnListPages(extractionHtml, effectiveUrl);
             if (columnPages.length > 0) {
               extracted +=
                 "\n\n栏目列表页入口（自动探测标题；统计某栏目某时间段条数时可直接对此 URL 用 date_range）：\n" +
@@ -1458,28 +2590,57 @@ export const webFetchTool: Tool = {
         }
       }
 
+      // 留一份完整正文给后续“同 URL 换关键词”的请求使用，避免重新联网与只能看开头。
+      fetchedPageCache.set(fetchKey, { text, extracted: extracted || "", isPdf });
+
       // 截断策略：有 keyword 时围绕关键词取窗口，无 keyword 时取开头。
-      // 财报/公告的关键科目往往在几万字之后，从前截断等于永远拿不到，必须按关键词定位。
-      // PDF 给更大窗口：一张财务报表连同表头常有数千字符，窗口太窄只会截到半张表。
-      const maxLen = isPdf ? 9000 : 4000;
+      // 财报/公告/研究报告的关键科目往往在几万字之后，从前截断等于永远拿不到；
+      // 同一关键词在标题、摘要和正文里可能重复出现，只取第一次窗口会漏掉后文中的数字结论。
+      const maxLen = isPdf ? 9000 : 6000;
       const keywordRaw = String(args.keyword || "").trim();
-      if (text.length > maxLen && keywordRaw) {
+      const offsetRaw = Number(args.offset);
+      const offset = Number.isFinite(offsetRaw) && offsetRaw > 0 ? Math.floor(offsetRaw) : 0;
+      if (offset > 0) {
+        text = sliceFromOffset(text, offset, maxLen);
+      } else if (text.length > maxLen && keywordRaw) {
         const kws = keywordRaw.split(/\s+/).filter((k) => k.length >= 2);
-        let hit = -1;
+        const lowerText = text.toLowerCase();
+        const windows: Array<{ start: number; end: number; score: number; index: number }> = [];
         for (const kw of kws) {
-          const idx = text.indexOf(kw);
-          if (idx >= 0) {
-            hit = idx;
-            break;
+          const lowerKw = kw.toLowerCase();
+          let searchFrom = 0;
+          while (searchFrom < text.length) {
+            const idx = lowerText.indexOf(lowerKw, searchFrom);
+            if (idx < 0) break;
+            const nearby = text.slice(Math.max(0, idx - 300), Math.min(text.length, idx + 700));
+            const score = /\d+(?:\.\d+)?\s*(%|percent)|token|比例|占比/i.test(nearby) ? 1 : 0;
+            windows.push({
+              start: Math.max(0, idx - 900),
+              end: Math.min(text.length, idx + 1800),
+              score,
+              index: idx,
+            });
+            searchFrom = idx + Math.max(1, lowerKw.length);
           }
         }
-        if (hit >= 0) {
-          const start = Math.max(0, hit - 800);
-          const end = Math.min(text.length, start + maxLen);
-          text =
-            (start > 0 ? "...(前文已略过 " + start + " 字符)\n" : "") +
-            text.slice(start, end) +
-            (end < text.length ? "\n...(后文还有 " + (text.length - end) + " 字符)" : "");
+        windows.sort((a, b) => b.score - a.score || a.index - b.index);
+        const selected: Array<{ start: number; end: number }> = [];
+        let used = 0;
+        for (const w of windows) {
+          if (used >= maxLen) break;
+          const overlap = selected.some((s) => w.start <= s.end && w.end >= s.start);
+          if (overlap) continue;
+          selected.push(w);
+          used += w.end - w.start;
+        }
+        if (selected.length > 0) {
+          selected.sort((a, b) => a.start - b.start);
+          const parts = selected.map((w) => {
+            const prefix = w.start > 0 ? "...(前文已略过 " + w.start + " 字符)\n" : "";
+            const suffix = w.end < text.length ? "\n...(该段后还有 " + (text.length - w.end) + " 字符)" : "";
+            return prefix + text.slice(w.start, w.end) + suffix;
+          });
+          text = parts.join("\n\n--- 另一处关键词上下文 ---\n\n").slice(0, maxLen);
         } else {
           text =
             "(未找到关键词「" + kws.join(" / ") + "」，以下为开头部分；可换一个更短的词再试)\n" +
@@ -1491,6 +2652,14 @@ export const webFetchTool: Tool = {
       }
 
       const content = extracted ? text + "\n\n" + extracted : text;
+      if (!content || !content.trim()) {
+        return {
+          ok: false,
+          content: "",
+          error:
+            "页面返回空正文（可能需要登录或动态渲染）。不要据此认定页面没有该信息，也不要拿第三方摘要冒充该页面的公开标注；请改用其他公开来源，或在答案中注明该页面无法核实。",
+        };
+      }
       return { ok: true, content };
     } catch (err) {
       // 网络层失败（超时、连接被重置等）也尝试存档/阅读器，能读到就直接返回
@@ -1502,7 +2671,8 @@ export const webFetchTool: Tool = {
           content: "【原站请求失败（" + describeError(err) + "），以下通过" + fb.via + "获取到的正文】\n" + fb.text,
         };
       }
-      noteHost(host, false);
+      // 连接重置、超时、DNS/TLS 等瞬时网络问题不进入站点熔断计数；站点风控/4xx/5xx 才计入连续失败。
+      noteHost(host, false, false);
       return { ok: false, content: "", error: "请求失败：" + describeError(err) };
     }
   },

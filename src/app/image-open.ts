@@ -2,6 +2,7 @@ import fs from "fs";
 import path from "path";
 import fetch from "node-fetch";
 import { spawn } from "child_process";
+import { proxyAgentForUrl } from "../core/proxy";
 
 /**
  * 图片落地与打开
@@ -32,6 +33,7 @@ export async function downloadImage(url: string, dir?: string): Promise<string> 
   const res = await fetch(url, {
     headers: { "User-Agent": UA, Referer: url },
     timeout: 20000,
+    agent: proxyAgentForUrl(url),
   });
 
   if (!res.ok) {
@@ -56,6 +58,9 @@ export async function downloadImage(url: string, dir?: string): Promise<string> 
 
 /** 调用系统默认看图器打开文件（不阻塞当前的终端会话） */
 export function openWithSystem(file: string): void {
+  // Bench / Runner 是无头评测环境：禁止调用系统看图器弹子窗口，避免产生未受评测管理的子进程。
+  if (process.env.HARNESS_BENCH_MODE === "1") return;
+
   const target = path.resolve(file);
 
   const commands: Array<{ cmd: string; args: string[] }> = [];

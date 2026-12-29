@@ -152,6 +152,30 @@ export function tryParseDecisionJson(text: string): AgentDecision | null {
     }
   }
 
+  // 3) 模型偶尔只输出工具参数的裸 JSON（例如 {"query":"...","limit":10}），
+  //    直接按参数结构补成对应工具调用，避免再浪费一轮格式纠正还跑不完。
+  for (const parsed of parsedObjects) {
+    const thought = typeof parsed.thought === "string" ? parsed.thought : "";
+    const query = typeof parsed.query === "string" ? parsed.query.trim() : "";
+    if (query) {
+      return {
+        thought,
+        action: "tool",
+        tool: "web_search",
+        args: { ...parsed },
+      };
+    }
+    const url = typeof parsed.url === "string" ? parsed.url.trim() : "";
+    if (url) {
+      return {
+        thought,
+        action: "tool",
+        tool: "web_fetch",
+        args: { ...parsed },
+      };
+    }
+  }
+
   return null;
 }
 

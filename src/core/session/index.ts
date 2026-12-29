@@ -7,6 +7,12 @@ import path from "path";
  */
 export type ChatRole = "system" | "user" | "assistant" | "tool";
 
+export interface MessageAttachment {
+  mediaType: string;
+  dataUrl: string;
+  alt?: string;
+}
+
 export interface ChatMessage {
   role: ChatRole;
   content: string;
@@ -15,6 +21,7 @@ export interface ChatMessage {
   toolCalls?: any[];
   /** 思考模式下 assistant 消息附带的推理内容（工具回合必须回传） */
   reasoningContent?: string;
+  attachments?: MessageAttachment[];
 }
 
 export interface SessionRecord extends ChatMessage {
@@ -63,6 +70,11 @@ export class Session {
     } catch {
       // 轨迹写入失败不影响对话
     }
+  }
+
+  /** 清空当前会话上下文（轨迹文件是追加写，不受影响，仍可复现） */
+  reset(): void {
+    this.messages = [];
   }
 
   /** 当前消息条数 */

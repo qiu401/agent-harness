@@ -1,3 +1,5 @@
+import { planBenchSearch, setActiveBenchSearchPlan, formatBenchSearchPlan } from "../core/tools/search/query-planner";
+import { within } from "../core/deadline";
 import readline from "readline";
 import { Runtime, createRuntime } from "./runtime";
 import { runAgentLoop, LoopStep } from "../core/agent-loop";
@@ -540,11 +542,20 @@ function resolveMaxSteps(): number {
 
 async function handleQuestion(runtime: Runtime, question: string, model: string): Promise<void> {
   console.log("");
-  const maxSteps = resolveMaxSteps();
-  const result = await runAgentLoop(runtime.session, question, {
-    maxSteps: maxSteps,
-    onStep: (step) => printStep(step, maxSteps),
-  });
+  const maxSteps = Math.min(resolveMaxSteps(),question.length>160?16:12);
+  const deadlineMs=Date.now()+130000;
+  let plannedQuestion=question;
+  setActiveBenchSearchPlan(null);
+  if(question.length>200 && /排除|不是|并非|except|excluding|was not|not the company/i.test(question)) {
+    try { const plan=await within(()=>planBenchSearch(question),12000,"检索规划");
+      if(plan){setActiveBenchSearchPlan(plan);plannedQuestion=question+"\n\n"+formatBenchSearchPlan(plan);}
+    } catch { /* continue with original question */ }
+  }
+  const result = await runAgentLoop(runtime.session, plannedQuestion, {
+    maxSteps, profile:"chat-bench", deadlineMs,
+    onStep: (step) => printStep(step,maxSteps),
+  }).finally(()=>setActiveBenchSearchPlan(null));
+
 
   if (result.ok) {
     printAnswerCard(result.answer);

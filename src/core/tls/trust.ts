@@ -1,5 +1,6 @@
 import fs from "fs";
 import https from "node:https";
+import { rootCertificates } from "node:tls";
 
 /**
  * Runner 会通过环境变量下发临时证书。Node 默认只稳定读取 NODE_EXTRA_CA_CERTS，
@@ -32,20 +33,32 @@ function loadRunnerCaBundle(): void {
     .map((item) => item.trim())
     .filter(Boolean);
 
-  const certificates = Array.from(new Set(paths.flatMap(readCertificates)));
-  extraCaCerts = certificates;
+  const runnerCertificates = Array.from(new Set(paths.flatMap(readCertificates)));
+  const certificates = Array.from(new Set([...rootCertificates, ...runnerCertificates]));
+  extraCaCerts = runnerCertificates;
 
-  if (certificates.length > 0) {
-    try {
-      https.globalAgent.options.ca = certificates;
-    } catch {
-      /* 某些 Node 版本全局 Agent 选项不可写时，证书仍会通过代理 Agent 注入。 */
-    }
+  try {
+    https.globalAgent.options.ca = certificates;
+  } catch {
+    /* 某些 Node 版本全局 Agent 选项不可写时，证书仍会通过代理 Agent 注入。 */
   }
 }
 
 export function getExtraCaCerts(): string[] {
   return extraCaCerts;
+}
+
+// Node 26 新增了 http.Agent.hasPendingRead 保护：异步 Agent（如 https-proxy-agent）
+// 返回刚建立的 TLSSocket 时，若句柄已有可读数据迹象，会被误判为失效连接并立刻以
+// "socket hang up" 销毁，导致经 Runner 临时代理的首个 TLS 握手偶发失败。
+// 这里恢复 Node 24 及以前的行为，避免请求在交给 HTTP 客户端前被误杀。
+try {
+  const internalAgent = require("_http_agent");
+  if (internalAgent && typeof internalAgent.hasPendingRead === "function") {
+    internalAgent.hasPendingRead = () => false;
+  }
+} catch {
+  /* 非 Node 26 或内部模块不可用时忽略 */
 }
 
 loadRunnerCaBundle();

@@ -1,21 +1,25 @@
+import { calculatorTool } from "./calculator";
 import { Tool } from "./types";
 import { webSearchTool } from "./web-search";
 import { webFetchTool } from "./web-fetch";
 import { imageSearchTool } from "./image-search";
+import { readImageTool } from "./read-image";
 
 export * from "./types";
-export { webSearchTool, webFetchTool, imageSearchTool };
+export { webSearchTool, webFetchTool, imageSearchTool, readImageTool };
 
 /** 工具注册表：名字 -> 实现 */
 export const TOOL_REGISTRY: Record<string, Tool> = {
   [webSearchTool.name]: webSearchTool,
   [webFetchTool.name]: webFetchTool,
   [imageSearchTool.name]: imageSearchTool,
+  [readImageTool.name]: readImageTool,
+  [calculatorTool.name]: calculatorTool,
 };
 
 /** 按名字取工具，不存在返回 undefined */
 export function getTool(name: string): Tool | undefined {
-  return TOOL_REGISTRY[name];
+  return Object.prototype.hasOwnProperty.call(TOOL_REGISTRY, name) ? TOOL_REGISTRY[name] : undefined;
 }
 
 /** 全部已注册工具 */

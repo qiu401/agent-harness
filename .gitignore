@@ -1,7 +1,8 @@
-/node_modules
-/dist
-/traces
-/trace.jsonl
 .env
+node_modules/
+traces/
+trace.jsonl
+trace-*.jsonl
+selftest-results/
+images/
 *.log
-agent.cmd

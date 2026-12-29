@@ -6,7 +6,15 @@
   "scripts": {
     "build": "tsc --outDir dist",
     "start": "node dist/cli.js",
-    "chat": "node dist/cli.js chat"
+    "chat": "node dist/cli.js chat",
+    "ask": "node dist/cli.js bench prompt",
+    "test": "npm run build && node tests/regression.js && node tests/integration.js && node tests/http-integration.js && node tests/directory-integration.js",
+    "selftest": "node scripts/selftest.js",
+    "selftest:quick": "node scripts/selftest.js --limit=5 --seed=20261228",
+    "selftest:sample": "node scripts/selftest.js --limit=20",
+    "selftest:all": "node scripts/selftest.js --all",
+    "selftest:web": "node scripts/selftest.js --web",
+    "test:integration": "npm run build && node tests/integration.js"
   },
   "dependencies": {
     "https-proxy-agent": "^7.0.6",
